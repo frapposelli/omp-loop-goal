@@ -1,0 +1,500 @@
+// Extension entry: registers `/loop-goal`, `/goal`-style gate handling, the `loop_schedule` tool,
+// event handlers, renderers and managed timers. Business logic lives in the sibling modules.
+
+import * as fs from "node:fs";
+import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
+import { loadConfig, configPath, stateDir, type LoopGoalConfig } from "./config.ts";
+import { handleLoopCommand, handleLoopGoalCommand, type CommandContext } from "./commands.ts";
+import { GoalController, type GoalHost, type StopEvent } from "./goal.ts";
+import { StdioGateway, defaultGatewayCommand } from "./gateway.ts";
+import { JudgeClient } from "./judge.ts";
+import { LoopScheduler, type LoopHost } from "./loop.ts";
+import { LoopGoalRun, type LoopGoalHost } from "./loopgoal.ts";
+import { FINAL_REPORT_DELIVERED_ENTRY, FINAL_REPORT_ENTRY, GOAL_ENTRY, LOOP_GOAL_ENTRY, TICKER_ENTRY, projectGoal, projectLoopGoal, projectTicker, projectTodos, readTranscript, touchedFiles, undeliveredFinalReport, type BranchEntryLike } from "./state.ts";
+import { runTicker, tickerCommitPrompt } from "./ticker.ts";
+import { renderChip } from "./ui.ts";
+import type { DecisionRecord, GoalRecord, LoopGoalRecord, LoopRecord, TickerRecord } from "./types.ts";
+
+const STATUS_KEY = "loop-goal";
+const REPORT_TYPE = "omp-loop-goal.report";
+const LOOP_FILE = "loops.json";
+const DECISIONS_FILE = "decisions.jsonl";
+
+/** Persisted scheduled loops (the timer graph is rebuilt from this on session start). */
+function readLoops(dir: string): LoopRecord[] {
+	try {
+		const parsed: unknown = JSON.parse(fs.readFileSync(`${dir}/${LOOP_FILE}`, "utf8"));
+		return Array.isArray(parsed) ? (parsed as LoopRecord[]).filter((r) => r && typeof r.id === "string") : [];
+	} catch {
+		return [];
+	}
+}
+
+function writeLoops(dir: string, records: readonly LoopRecord[]): void {
+	try {
+		fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+		const file = `${dir}/${LOOP_FILE}`;
+		const tmp = `${file}.${process.pid}.tmp`;
+		fs.writeFileSync(tmp, `${JSON.stringify(records, null, 2)}\n`, { mode: 0o600 });
+		fs.renameSync(tmp, file);
+	} catch {
+		// Persistence is best-effort: a read-only state dir must not break the session.
+	}
+}
+
+function appendDecision(dir: string, record: DecisionRecord): void {
+	try {
+		fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+		fs.appendFileSync(`${dir}/${DECISIONS_FILE}`, `${JSON.stringify(record)}\n`, { mode: 0o600 });
+	} catch {
+		// Decision logging must never fail a turn.
+	}
+}
+
+export default async function loopGoal(pi: ExtensionAPI): Promise<void> {
+	if (process.env.OMP_LOOP_GOAL_DISABLED === "1") return;
+	registerLoopGoal(pi);
+}
+
+export function registerLoopGoal(pi: ExtensionAPI): void {
+	const loaded = loadConfig(configPath());
+	if (!loaded.config.enabled) return;
+
+	let cfg: LoopGoalConfig = loaded.config;
+	let sessionId = "";
+	let cwd = process.cwd();
+	/** Timers are created through `ctx.setTimeout` so a throwing callback cannot kill the session. */
+	let timerCtx: ExtensionContext | undefined;
+	const timers = new Set<unknown>();
+	let lastActive: ExtensionContext | undefined;
+	/** A report journalled during a final stop, delivered on the next turn. */
+	/**
+	 * Reports owed to the transcript, oldest first. A single slot dropped a superseded report
+	 * without ever marking it delivered, so it would resurface on a later session start.
+	 */
+	let pendingReports: Array<{ id: string; text: string }> = [];
+	/**
+	 * Set when we asked the model to arm native goal mode and no `goal_updated` has confirmed it.
+	 * Sending the instruction is not evidence the model acted on it: `goal` then reports no goal.
+	 */
+	let awaitGoalConfirm: { since: number; warned: boolean } | undefined;
+
+	const gateway = new StdioGateway(defaultGatewayCommand());
+	const client = new JudgeClient(gateway);
+
+	const goalHost: GoalHost = {
+		sendHidden: (text) => sendHidden(text),
+		sendVisible: (text) => sendVisible(text),
+		sendVisibleTurn: (text) => sendVisibleTurn(text),
+		branch: () => branchNow(),
+		armNativeGoalTool: async () => {
+			try {
+				const active = pi.getActiveTools();
+				if (active.includes("goal")) {
+					awaitGoalConfirm = { since: Date.now(), warned: false };
+					return true;
+				}
+				// omp ships the goal tool inactive; goal mode cannot be armed without it.
+				await pi.setActiveTools([...active, "goal"]);
+				const ok = pi.getActiveTools().includes("goal");
+				if (ok) awaitGoalConfirm = { since: Date.now(), warned: false };
+				return ok;
+			} catch (err) {
+				pi.logger?.debug?.(`loop-goal: cannot activate the goal tool: ${(err as Error)?.message}`);
+				return false;
+			}
+		},
+		persist: (record) => pi.appendEntry(GOAL_ENTRY, record),
+		log: (row) => {
+			if (!cfg.logging.decisions) return;
+			appendDecision(stateDir(), {
+				v: 1,
+				ts: Date.now(),
+				kind: row.kind,
+				sessionId,
+				goalId: row.goalId,
+				loopId: null,
+				judgeModel: row.judgeModel,
+				verdict: row.verdict,
+				reason: row.reason,
+				latencyMs: row.latencyMs,
+				iteration: row.iteration,
+			});
+		},
+		notify: (text, level) => {
+			if (lastActive?.hasUI) lastActive.ui.notify(text, level ?? "info");
+		},
+		updateStatus: () => updateStatus(),
+	};
+
+	const loopHost: LoopHost = {
+		fire: (prompt) => fireTick(prompt),
+		sendVisible: (text) => sendVisible(text),
+		notify: (text, level) => {
+			if (lastActive?.hasUI) lastActive.ui.notify(text, level ?? "info");
+		},
+		updateStatus: () => updateStatus(),
+		persist: () => persistLoops(),
+		drop: () => persistLoops(),
+		setTimer: (fn, ms) => {
+			const ctx = timerCtx;
+			if (!ctx) return undefined;
+			const handle = ctx.setTimeout(() => {
+				timers.delete(handle);
+				fn();
+			}, Math.max(0, ms));
+			timers.add(handle);
+			return handle;
+		},
+		clearTimer: (handle) => {
+			if (handle === undefined) return;
+			timers.delete(handle);
+			timerCtx?.clearTimer(handle as never);
+		},
+		sessionId: () => sessionId,
+		cwd: () => cwd,
+	};
+
+	const goal = new GoalController(goalHost, client, cfg);
+	const loops = new LoopScheduler(loopHost, cfg);
+
+	// ── loop-goal orchestration ────────────────────────────────────────────────────────────
+	let loopGoalRecord: LoopGoalRecord | undefined;
+
+	const loopGoalHost: LoopGoalHost = {
+		sendVisible: (text) => sendVisible(text),
+		persistReport: (text) => {
+			const id = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 7)}`;
+			pi.appendEntry(FINAL_REPORT_ENTRY, { id, text, ts: Date.now() });
+			pendingReports.push({ id, text });
+		},
+		notify: (text, level) => {
+			if (lastActive?.hasUI) lastActive.ui.notify(text, level ?? "info");
+		},
+		updateStatus: () => updateStatus(),
+		persist: (record) => {
+			loopGoalRecord = record;
+			pi.appendEntry(LOOP_GOAL_ENTRY, record);
+		},
+		scheduleTick: (delaySeconds, reason, prompt) => {
+			const result = loops.schedule({ delaySeconds, reason, prompt });
+			if (!result.ok && lastActive?.hasUI) lastActive.ui.notify(`loop-goal: ${result.text}`, "warning");
+			return result.ok;
+		},
+		stopLoops: (reason) => loops.stopAll(reason),
+		fireTick: (prompt) => fireTick(prompt),
+		escalate: async (tier) => {
+			const ctx = lastActive;
+			const spec = ctx?.models.resolve(tier);
+			if (!spec) return false;
+			return pi.setModel(spec);
+		},
+		stateFor: (record) => {
+			const branch = branchNow();
+			const transcript = readTranscript(branch);
+			return {
+				messages: transcript.messages,
+				facts: `Goal: ${record.condition}\nOpen todos:\n${projectTodos(branch)
+					.map((p) => `- ${p.name}: ${p.tasks.map((t) => `[${t.status}] ${t.content}`).join("; ")}`)
+					.join("\n")}\nFiles touched: ${touchedFiles(branch).slice(-15).join(", ") || "none recorded"}`,
+			};
+		},
+	};
+
+	const run = new LoopGoalRun(loopGoalHost, client, goal, loops, cfg);
+
+	// ── delivery helpers ───────────────────────────────────────────────────────────────────
+	function sendVisible(text: string): void {
+		if (!text) return;
+		pi.sendMessage({ customType: REPORT_TYPE, content: text, display: true }, { deliverAs: "followUp", triggerTurn: true });
+	}
+
+	/** Visible text that starts a turn when the session is idle. */
+	function sendVisibleTurn(text: string): void {
+		if (!text) return;
+		pi.sendMessage({ customType: REPORT_TYPE, content: text, display: true }, { deliverAs: "nextTurn", triggerTurn: true });
+	}
+
+	function sendHidden(text: string): void {
+		if (!text) return;
+		pi.sendMessage({ customType: `${REPORT_TYPE}.instruction`, content: text, display: false }, { deliverAs: "nextTurn", triggerTurn: false });
+	}
+
+	/** A tick: hidden prompt that starts (or continues) the run. */
+	function fireTick(text: string): void {
+		try {
+			pi.sendMessage({ customType: `${REPORT_TYPE}.tick`, content: text, display: false }, { deliverAs: "nextTurn", triggerTurn: true });
+		} catch (err) {
+			pi.logger?.error?.(`loop-goal tick: ${(err as Error)?.message}`);
+		}
+	}
+
+	/** Queue any report the journal says is still owed to the transcript. */
+	function pendingFinalReport(branch: readonly BranchEntryLike[]): void {
+		const found = undeliveredFinalReport(branch);
+		if (found) pendingReports.push(found);
+	}
+
+	function branchNow(): readonly BranchEntryLike[] {
+		try {
+			return (lastActive?.sessionManager.getBranch() ?? []) as unknown as BranchEntryLike[];
+		} catch {
+			return [];
+		}
+	}
+
+	function persistLoops(): void {
+		writeLoops(loaded.stateDir, loops.active);
+	}
+
+	function updateStatus(): void {
+		const ctx = lastActive;
+		if (!ctx?.hasUI) return;
+		const activeLoop = loops.active[0];
+		const goalRecord = goal.goal;
+		const chip = renderChip({
+			now: Date.now(),
+			...(goalRecord && goalRecord.status !== "cleared" ? { goal: { iterations: goalRecord.iterations, max: goalRecord.maxIterations, status: goalRecord.status } } : {}),
+			...(activeLoop ? { loop: { nextFireAt: activeLoop.nextFireAt, cadence: activeLoop.cadence, ticks: activeLoop.ticks } } : {}),
+			...(loopGoalRecord && loopGoalRecord.phase !== "idle" ? { loopGoal: { iteration: loopGoalRecord.iteration, max: loopGoalRecord.maxIterations, score: loopGoalRecord.lastScore, phase: loopGoalRecord.phase } } : {}),
+		});
+		ctx.ui.setStatus(STATUS_KEY, chip);
+	}
+
+	function commandContext(): CommandContext {
+		return {
+			cfg,
+			cfgPath: loaded.path,
+			stateDir: loaded.stateDir,
+			goal,
+			loops,
+			loopGoal: {
+				get: () => loopGoalRecord,
+				stop: (reason) => run.stop(reason),
+				start: async (input, opts) => {
+					const started = await run.start({
+						condition: input,
+						autonomous: opts.autonomous,
+						maxIterations: opts.maxIterations,
+						budget: opts.budget,
+					});
+					if (!started.ok) return started;
+					return { ok: true };
+				},
+			},
+			persistGoal: () => persistLoops(),
+			persistLoopGoal: (record) => {
+				loopGoalRecord = record;
+				pi.appendEntry(LOOP_GOAL_ENTRY, record);
+			},
+			sendVisible: (text) => sendVisible(text),
+			sendVisibleTurn: (text) => sendVisibleTurn(text),
+			sendHidden: (text) => sendHidden(text),
+			fireUser: (prompt) => fireTick(prompt),
+			notify: (text, level) => {
+				if (lastActive?.hasUI) lastActive.ui.notify(text, level ?? "info");
+			},
+			updateStatus: () => updateStatus(),
+			branch: () => branchNow(),
+			sessionId: () => sessionId,
+			judgeUnavailable: () => goal.judgeUnavailable,
+			now: () => Date.now(),
+			recentDecisions: () => [],
+		};
+	}
+
+	// ── events ─────────────────────────────────────────────────────────────────────────────
+	pi.on("session_start", async (_event, ctx) => {
+		try {
+			if (ctx.agent?.kind !== "main") return;
+			lastActive = ctx;
+			timerCtx = ctx;
+			sessionId = ctx.sessionManager.getSessionId() ?? "";
+			cwd = ctx.cwd;
+			const branch = branchNow();
+			goal.restore(projectGoal(branch));
+			pendingReports = [];
+			pendingFinalReport(branch);
+			loopGoalRecord = projectLoopGoal(branch);
+			run.restore(loopGoalRecord);
+			const restored = loops.restore(readLoops(loaded.stateDir));
+			if (restored.firedLate && ctx.hasUI) ctx.ui.notify(`loop-goal: ${restored.firedLate} loop(s) missed their fire time and were run once.`, "info");
+			for (const warning of loaded.warnings) if (ctx.hasUI) ctx.ui.notify(`loop-goal config: ${warning}`, "warning");
+			updateStatus();
+		} catch (err) {
+			pi.logger?.error?.(`loop-goal session_start: ${(err as Error)?.message}`);
+		}
+	});
+
+	pi.on("session_stop", async (event, ctx) => {
+		try {
+			if (ctx.agent?.kind !== "main") return undefined;
+			lastActive = ctx;
+			if (event.signal.aborted) return undefined;
+			const stopEvent = event as unknown as StopEvent;
+			const active = run.current;
+			// A loop-goal iteration is scored before the gate decides: a low score must not let
+			// the session finish just because the condition happens to read as satisfied.
+			if (active && (active.phase === "running" || active.phase === "stopped")) await run.afterTick();
+			const gated = await goal.onStop(stopEvent);
+			if (gated) return gated;
+			return loops.keepalive();
+		} catch (err) {
+			pi.logger?.error?.(`loop-goal session_stop: ${(err as Error)?.message}`);
+			return undefined;
+		}
+	});
+
+	pi.on("agent_end", async (event, ctx) => {
+		try {
+			if (ctx.agent?.kind !== "main") return;
+			lastActive = ctx;
+			timerCtx = ctx;
+			loops.settle();
+			checkGoalConfirm(ctx);
+			deliverPendingReport();
+			await runTickerPass(ctx);
+		} catch (err) {
+			pi.logger?.error?.(`loop-goal agent_end: ${(err as Error)?.message}`);
+		}
+	});
+
+	/**
+	 * The arm instruction can be journaled yet never reach context. One turn without a
+	 * `goal_updated` means native goal mode is not running; say so instead of pretending.
+	 */
+	function checkGoalConfirm(ctx: ExtensionContext): void {
+		const pending = awaitGoalConfirm;
+		if (!pending || pending.warned) return;
+		awaitGoalConfirm = undefined;
+		if (!goal.goal || ctx.agent?.kind !== "main") return;
+		if (ctx.hasUI) ctx.ui.notify("loop-goal: omp did not report an active native goal; the judge stop gate is enforcing the condition on its own.", "warning");
+	}
+
+	/** The host drops visible messages emitted inside the final `session_stop`; send them later. */
+	function deliverPendingReport(): void {
+		const owed = pendingReports;
+		if (!owed.length) return;
+		pendingReports = [];
+		for (const report of owed) {
+			sendVisible(report.text);
+			// Once shown, the report must never be replayed by a later session start.
+			if (report.id) pi.appendEntry(FINAL_REPORT_DELIVERED_ENTRY, { ref: report.id, ts: Date.now() });
+		}
+	}
+
+	pi.on("session_shutdown", async () => {
+		for (const handle of timers) timerCtx?.clearTimer(handle as never);
+		timers.clear();
+		client.close();
+	});
+
+	pi.on("goal_updated", (event, ctx) => {
+		try {
+			if (ctx.agent?.kind !== "main") return;
+			const payload = event as unknown as { goal?: { status?: string; objective?: string } | null };
+			const status = payload.goal?.status;
+			if (payload.goal) awaitGoalConfirm = undefined;
+			const own = goal.goal;
+			// The user dropped the native goal: release our gate so it cannot trap the session.
+			if (!payload.goal && own && own.status === "active") {
+				goal.clear();
+				if (loopGoalRecord?.phase === "running") run.stop("the goal was dropped");
+				updateStatus();
+			} else if (status === "complete" && own && own.status === "active") {
+				// The model completed the native goal; the judge still decides whether the gate holds.
+				updateStatus();
+			}
+		} catch {
+			// goal_updated is advisory only.
+		}
+	});
+
+	/** Task ticker: reconcile todos with what actually happened, debounced. */
+	async function runTickerPass(ctx: ExtensionContext): Promise<void> {
+		if (!cfg.ticker.enabled) return;
+		const branch = branchNow();
+		const phases = projectTodos(branch);
+		if (!phases.length) return;
+		const previous = projectTicker(branch);
+		try {
+			const verdict = await runTicker(
+				client,
+				cfg,
+				previous,
+				{
+					messages: readTranscript(branch).messages,
+					phases,
+					facts: `Session ${ctx.sessionManager.getSessionId() ?? ""}`,
+				},
+				() => Date.now(),
+			);
+			const record: TickerRecord = verdict.updated;
+			pi.appendEntry(TICKER_ENTRY, record);
+			if (verdict.confirmedDone.length) {
+				const prompt = tickerCommitPrompt(phases, verdict.confirmedDone);
+				if (prompt) sendHidden(prompt);
+			}
+		} catch (err) {
+			pi.logger?.debug?.(`loop-goal ticker: ${(err as Error)?.message}`);
+		}
+	}
+
+	// ── registration ───────────────────────────────────────────────────────────────────────
+	pi.registerMessageRenderer?.(REPORT_TYPE, (message: { content?: unknown }) => {
+		const text = typeof message?.content === "string" ? message.content : "";
+		if (!text) return undefined;
+		return { render: (width: number) => text.split("\n").map((line) => ` ${line.slice(0, Math.max(1, width - 1))}`) };
+	});
+
+	pi.registerCommand("loop-goal", {
+		description: "Claude-style goal gate + loop scheduler: run autonomously until a judge verifies the condition",
+		handler: async (args, ctx) => {
+			lastActive = ctx;
+			timerCtx = ctx;
+			try {
+				const text = await handleLoopGoalCommand(typeof args === "string" ? args : "", commandContext());
+				if (text) sendVisible(text);
+			} catch (err) {
+				if (ctx.hasUI) ctx.ui.notify(`loop-goal: ${(err as Error)?.message ?? err}`, "error");
+			}
+		},
+	});
+
+	const z = pi.zod;
+	pi.registerTool({
+		name: "loop_schedule",
+		label: "Schedule Loop Wakeup",
+		description:
+			"Arm the next run of the active self-paced loop, or stop it. Call this at the end of every loop turn: pass delaySeconds and a one-sentence reason to continue, or stop:true when the loop's work is finished. Set noop:true when the run changed nothing.",
+		parameters: z.object({
+			delaySeconds: z.number().optional().describe("Seconds until the next run (clamped to the configured window)."),
+			reason: z.string().optional().describe("One short sentence on why this delay; required unless stop is true."),
+			prompt: z.string().optional().describe("Replacement loop prompt; omit to keep the current one."),
+			stop: z.boolean().optional().describe("Stop the loop instead of scheduling another run."),
+			noop: z.boolean().optional().describe("True when this run changed nothing worth keeping."),
+		}),
+		async execute(_toolCallId, params) {
+			const result = loops.schedule({
+				delaySeconds: params.delaySeconds,
+				reason: params.reason,
+				prompt: params.prompt,
+				stop: params.stop,
+				noop: params.noop,
+			});
+			// A combined run outlives its loop: finalize it, or it stays "running" with no score.
+			if (result.ok && params.stop) {
+				try {
+					await run.modelStopped();
+				} catch (err) {
+					pi.logger?.error?.(`loop-goal modelStopped: ${(err as Error)?.message}`);
+				}
+			}
+			return {
+				content: [{ type: "text" as const, text: result.text }],
+				isError: !result.ok,
+				details: { ok: result.ok },
+			};
+		},
+	});
+}

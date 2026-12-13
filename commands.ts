@@ -1,0 +1,255 @@
+// `/loop-goal` command handlers and argument parsing. Returns text the caller renders.
+
+import type { LoopGoalConfig } from "./config.ts";
+import { GOAL_DROP_INSTRUCTION, GOAL_PAUSE_INSTRUCTION, GOAL_RESUME_INSTRUCTION, fill } from "./prompts.ts";
+import type { GoalController } from "./goal.ts";
+import type { LoopScheduler } from "./loop.ts";
+import { parseLoop } from "./loop.ts";
+import { touchedFiles, type BranchEntryLike } from "./state.ts";
+import { humanDelta, runReport, statusReport, truncate } from "./ui.ts";
+import type { DecisionRecord, LoopGoalRecord, LoopRecord } from "./types.ts";
+
+export interface CommandContext {
+	cfg: LoopGoalConfig;
+	cfgPath: string;
+	stateDir: string;
+	goal: GoalController;
+	loops: LoopScheduler;
+	loopGoal: { get(): LoopGoalRecord | undefined; stop(reason: string): void; start(input: string, opts: { autonomous: boolean; maxIterations: number; budget: number | undefined }): { ok: true } | { ok: false; error: string } };
+	persistGoal(): void;
+	persistLoopGoal(record: LoopGoalRecord): void;
+	sendVisible(text: string): void;
+	sendVisibleTurn(text: string): void;
+	sendHidden(text: string): void;
+	/** Deliver a tick prompt now, starting a turn. */
+	fireUser(prompt: string): void;
+	notify(text: string, level?: "info" | "warning" | "error"): void;
+	updateStatus(): void;
+	branch(): readonly BranchEntryLike[];
+	sessionId(): string;
+	judgeUnavailable(): boolean;
+	now(): number;
+	/** Recent decision log rows for the report, newest last. */
+	recentDecisions(limit: number): DecisionRecord[];
+}
+
+const GOAL_USAGE = [
+	"Usage:",
+	"  /loop-goal <condition> [--autonomous] [--max-iterations N] [--budget N]",
+	"  /loop-goal status | report | stop | config",
+	"",
+	"  /loop-goal new <condition> [flags]   replace the current run",
+	"  /loop-goal goal <condition>          only the stop gate, no loop",
+	"  /loop-goal loop [interval] <prompt>  only the loop, no gate",
+	"  /loop-goal pause | resume | clear    control the stop gate",
+].join("\n");
+
+/** Dispatch `/loop-goal ...`. Always returns text (the caller shows it). */
+export async function handleLoopGoalCommand(args: string | undefined, ctx: CommandContext): Promise<string> {
+	const raw = String(args ?? "").trim();
+	if (!raw) return GOAL_USAGE;
+	const [head, ...rest] = raw.split(/\s+/);
+	const tail = raw.slice(head.length).trim();
+
+	switch (head.toLowerCase()) {
+		case "help":
+		case "-h":
+		case "--help":
+			return GOAL_USAGE;
+		case "status":
+			return statusReport({
+				cfg: ctx.cfg,
+				cfgPath: ctx.cfgPath,
+				stateDir: ctx.stateDir,
+				goal: ctx.goal.goal,
+				loopGoal: ctx.loopGoal.get(),
+				loops: ctx.loops.active,
+				ticker: undefined,
+				judgeUnavailable: ctx.judgeUnavailable(),
+				sessionId: ctx.sessionId(),
+				now: ctx.now(),
+			});
+		case "report":
+			return runReport(
+				{
+					cfg: ctx.cfg,
+					cfgPath: ctx.cfgPath,
+					stateDir: ctx.stateDir,
+					goal: ctx.goal.goal,
+					loopGoal: ctx.loopGoal.get(),
+					loops: ctx.loops.active,
+					judgeUnavailable: ctx.judgeUnavailable(),
+					sessionId: ctx.sessionId(),
+					now: ctx.now(),
+				},
+				{ files: touchedFiles(ctx.branch()) },
+			);
+		case "config":
+			return [`effective config (${ctx.cfgPath})`, JSON.stringify(ctx.cfg, null, 2), `state dir: ${ctx.stateDir}`].join("\n");
+		case "stop":
+			return stopEverything(ctx, "the user ran /loop-goal stop");
+		case "clear":
+			return clearGoal(ctx);
+		case "pause":
+			return pauseGoal(ctx);
+		case "resume":
+			return resumeGoal(ctx);
+		case "goal":
+			return await startGateOnly(ctx, tail);
+		case "loop":
+			return handleLoopCommand(tail, ctx);
+		case "new":
+			return await startCombined(ctx, tail, true);
+		default:
+			return await startCombined(ctx, raw, false);
+	}
+}
+
+interface Flags {
+	condition: string;
+	autonomous: boolean;
+	maxIterations?: number;
+	budget?: number;
+	errors: string[];
+}
+
+/** Split `--flag value` pairs out of the argument string. */
+export function parseFlags(input: string): Flags {
+	const errors: string[] = [];
+	let autonomous = false;
+	let maxIterations: number | undefined;
+	let budget: number | undefined;
+	const words: string[] = [];
+	const tokens = String(input ?? "").split(/\s+/).filter(Boolean);
+	for (let i = 0; i < tokens.length; i++) {
+		const token = tokens[i];
+		if (token === "--autonomous" || token === "-a") {
+			autonomous = true;
+			continue;
+		}
+		if (token === "--max-iterations" || token === "--max") {
+			const value = tokens[++i];
+			const n = Number(value);
+			if (!Number.isFinite(n) || n < 1) errors.push(`--max-iterations needs a positive number (got ${value ?? "nothing"})`);
+			else maxIterations = Math.round(n);
+			continue;
+		}
+		if (token === "--budget") {
+			const value = tokens[++i];
+			const n = Number(value);
+			if (!Number.isFinite(n) || n < 1) errors.push(`--budget needs a positive number (got ${value ?? "nothing"})`);
+			else budget = Math.round(n);
+			continue;
+		}
+		words.push(token);
+	}
+	return { condition: words.join(" ").trim(), autonomous, maxIterations, budget, errors };
+}
+
+async function startCombined(ctx: CommandContext, raw: string, force: boolean): Promise<string> {
+	const flags = parseFlags(raw);
+	if (flags.errors.length) return flags.errors.join("\n");
+	const existing = ctx.loopGoal.get();
+	if (existing && existing.phase === "running" && !force)
+		return `A loop-goal run is already active (${existing.iteration}/${existing.maxIterations}, score ${existing.lastScore ?? "—"}/4).\nRun /loop-goal status, /loop-goal new <condition> to replace it, or /loop-goal stop.`;
+	const started = await ctx.loopGoal.start(flags.condition, {
+		autonomous: flags.autonomous || ctx.cfg.loop.autonomous,
+		maxIterations: flags.maxIterations ?? ctx.cfg.loopGoal.maxIterations,
+		budget: flags.budget,
+	});
+	if (!started.ok) return started.error;
+	ctx.updateStatus();
+	const goal = ctx.goal.goal;
+	const parts = [`Loop goal started${flags.autonomous ? " (autonomous)" : ""}.`];
+	if (goal) parts.push(`Stop gate: ${goal.condition}`);
+	parts.push(`Iteration cap: ${flags.maxIterations ?? ctx.cfg.loopGoal.maxIterations} · success at score ${ctx.cfg.loopGoal.successScore}/4`);
+	parts.push("Working now; each turn is verified by the judge before the next one is scheduled.");
+	return parts.join("\n");
+}
+
+async function startGateOnly(ctx: CommandContext, tail: string): Promise<string> {
+	const flags = parseFlags(tail);
+	if (flags.errors.length) return flags.errors.join("\n");
+	const result = await ctx.goal.activate(flags.condition, { maxIterations: flags.maxIterations, budget: flags.budget });
+	if (!result.ok) return result.error;
+	// Arm and start working in the same turn: a gate nobody works against is pure friction.
+	ctx.sendVisibleTurn(
+		fill(
+			"Goal set: {{condition}}\n\nA session-scoped stop gate is now active. Briefly acknowledge the goal, then immediately start working toward it — treat the condition itself as your directive and do not pause to ask the user what to do. The gate blocks stopping until the condition holds, and it clears itself once it does.",
+			{ condition: result.goal.condition },
+		),
+	);
+	return "";
+}
+
+function stopEverything(ctx: CommandContext, reason: string): string {
+	const hadGoal = Boolean(ctx.goal.goal && ctx.goal.goal.status === "active");
+	ctx.loops.stopAll(reason);
+	ctx.loopGoal.stop(reason);
+	if (hadGoal) {
+		ctx.goal.clear();
+		if (ctx.cfg.goal.useNativeGoal) ctx.sendHidden(GOAL_DROP_INSTRUCTION);
+	}
+	ctx.updateStatus();
+	return "Stopped: the loop schedule, loop-goal run and stop gate are all cleared.";
+}
+
+function clearGoal(ctx: CommandContext): string {
+	const goal = ctx.goal.clear();
+	if (!goal) return "No goal is set in this session.";
+	if (ctx.cfg.goal.useNativeGoal) ctx.sendHidden(GOAL_DROP_INSTRUCTION);
+	ctx.updateStatus();
+	ctx.sendVisible("Goal cleared.");
+	return "";
+}
+
+function pauseGoal(ctx: CommandContext): string {
+	const goal = ctx.goal.pause();
+	if (!goal) return "No goal is set in this session.";
+	if (ctx.cfg.goal.useNativeGoal) ctx.sendHidden(GOAL_PAUSE_INSTRUCTION);
+	ctx.updateStatus();
+	return "Goal paused: the stop gate no longer blocks finishing.";
+}
+
+function resumeGoal(ctx: CommandContext): string {
+	const goal = ctx.goal.resume();
+	if (!goal) return ctx.goal.goal ? `Goal is ${ctx.goal.goal.status}, not paused.` : "No goal is set in this session.";
+	if (ctx.cfg.goal.useNativeGoal) ctx.sendHidden(GOAL_RESUME_INSTRUCTION);
+	ctx.updateStatus();
+	return "Goal resumed.";
+}
+
+/** `/loop [interval] <prompt>` — Claude's loop, independent of any stop gate. */
+export async function handleLoopCommand(args: string | undefined, ctx: CommandContext): Promise<string> {
+	const raw = String(args ?? "").trim();
+	if (!raw) return [
+		"Usage: /loop [interval] <prompt>",
+		"",
+		"  5m /babysit-prs              every 5 minutes",
+		"  check the deploy every 20m   every 20 minutes",
+		"  check the deploy             self-paced: the model picks the delay",
+		"  /loop stop | list | status",
+	].join("\n");
+	const [head, ...rest] = raw.split(/\s+/);
+	const tail = raw.slice(head.length).trim();
+	if (head.toLowerCase() === "stop") {
+		if (!ctx.loops.active.length) return "No loop is scheduled in this session.";
+		ctx.loops.stopAll("the user ran /loop stop");
+		return "All loops stopped.";
+	}
+	if (head.toLowerCase() === "list" || head.toLowerCase() === "status") {
+		const loops = ctx.loops.active;
+		if (!loops.length) return "No loop is scheduled in this session.";
+		return loops
+			.map((loop: LoopRecord) => `${loop.id} · ${loop.kind} · ${loop.cadence} · next ${loop.nextFireAt ? humanDelta(loop.nextFireAt - ctx.now()) : "after this turn"} · ${truncate(loop.prompt, 80)}`)
+			.join("\n");
+	}
+	const parsed = parseLoop(raw);
+	if (!parsed) return "Usage: /loop [interval] <prompt>";
+	const started = ctx.loops.start(parsed, { autonomous: ctx.cfg.loop.autonomous });
+	if (!started.ok) return started.error;
+	const lines = [`Loop started: ${parsed.cron ? `${parsed.cadence} (cron ${parsed.cron})` : "self-paced"}`];
+	if (parsed.roundNote) lines.push(`Note: ${parsed.roundNote}`);
+	lines.push(parsed.cron ? `Runs now, then on the cron grid. Auto-expires after ${ctx.cfg.loop.expiryDays} days; stop with /loop stop.` : "Ran now. The model schedules the next wakeup; stop with /loop stop.");
+	return lines.join("\n");
+}

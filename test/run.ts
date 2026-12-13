@@ -1,0 +1,1059 @@
+// Self-contained test runner (no deps). Run with:
+//   BUN_BE_BUN=1 omp test/run.ts
+// Every test is offline: the judge transport and the host `pi` object are injected seams.
+
+import * as assert from "node:assert/strict";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { DEFAULT_CONFIG, configPath, deepMerge, loadConfig, stateDir, validateConfig, type LoopGoalConfig } from "../config.ts";
+import { handleLoopCommand, handleLoopGoalCommand, parseFlags, type CommandContext } from "../commands.ts";
+import { GoalController, buildGoalState, checkCondition, displayLength, type GoalHost } from "../goal.ts";
+import type { GatewayResponse, GatewayTransport } from "../gateway.ts";
+import { GatewayUnavailableError } from "../gateway.ts";
+import { JUDGE_BACKOFF_MS, JudgeClient, JudgeError, levelFromScore, parseJudgeResponse } from "../judge.ts";
+import { LoopScheduler, compileCron, cronMatches, cronOf, nextCronFire, parseLoop, type LoopHost } from "../loop.ts";
+import { LoopGoalRun, type LoopGoalHost } from "../loopgoal.ts";
+import {
+	AUTONOMOUS_LOOP_DYNAMIC_SENTINEL,
+	AUTONOMOUS_LOOP_SENTINEL,
+	AUTONOMOUS_PREAMBLE,
+	AUTONOMOUS_TICK,
+	GOAL_ARM_INSTRUCTION,
+	GOAL_GATE_QUESTION,
+	LOOP_CONTINUE_QUESTION,
+	LOOP_GOAL_SENTINEL,
+	LOOP_GOAL_TICK,
+	Q,
+	STRONG_RESULT_QUESTION,
+	TICKER_QUESTION,
+	buildObjective,
+	fill,
+	goalGateQuestion,
+	goalImpossibleQuestion,
+	isSentinel,
+	strongResultQuestion,
+} from "../prompts.ts";
+import { FINAL_REPORT_DELIVERED_ENTRY, FINAL_REPORT_ENTRY, projectGoal, projectLoopGoal, projectTodos, openTodoItems, readTranscript, touchedFiles, undeliveredFinalReport, GOAL_ENTRY, type BranchEntryLike } from "../state.ts";
+import { runTicker, TICKER_QUESTION_PREFIX } from "../ticker.ts";
+import { humanDelta, renderChip, statusReport } from "../ui.ts";
+import type { JudgeAnswer, JudgeState, LoopGoalRecord, LoopRecord, Questions, TickerRecord } from "../types.ts";
+
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "loop-goal-test-"));
+process.env.OMP_LOOP_GOAL_STATE = path.join(tmp, "state");
+process.env.OMP_LOOP_GOAL_CONFIG = path.join(tmp, "config.json");
+
+const tests: Array<[string, () => void | Promise<void>]> = [];
+const test = (name: string, fn: () => void | Promise<void>) => tests.push([name, fn]);
+
+const cfgWith = (over: unknown): LoopGoalConfig => validateConfig(deepMerge(structuredClone(DEFAULT_CONFIG), over)).config;
+
+// ── fakes ───────────────────────────────────────────────────────────────────────────────────
+
+interface FakeGateway extends GatewayTransport {
+	requests: Array<{ body: unknown }>;
+	respond(body: unknown, status?: number): void;
+	fail(error: Error): void;
+}
+
+function fakeGateway(): FakeGateway {
+	const pending: Array<{ body: unknown; resolve: (r: GatewayResponse) => void; reject: (e: Error) => void }> = [];
+	const gw: FakeGateway = {
+		requests: [],
+		request(_path, body, opts) {
+			gw.requests.push({ body });
+			const { promise, resolve, reject } = Promise.withResolvers<GatewayResponse>();
+			pending.push({ body, resolve, reject });
+			// Emulate the real transport's deadline: an unanswered request rejects when it expires.
+			if (opts.timeoutMs > 0 && opts.timeoutMs <= 50)
+				setTimeout(() => {
+					const index = pending.findIndex((p) => p.resolve === resolve);
+					if (index >= 0) {
+						pending.splice(index, 1);
+						reject(new Error("request deadline exceeded"));
+					}
+				}, opts.timeoutMs).unref?.();
+			return promise;
+		},
+		close() {},
+		respond(body, status = 200) {
+			const next = pending.shift();
+			if (!next) throw new Error("no pending judge request");
+			next.resolve({ status, body });
+		},
+		fail(error) {
+			const next = pending.shift();
+			if (!next) throw new Error("no pending judge request");
+			next.reject(error);
+		},
+	};
+	return gw;
+}
+
+/** Let the gateway's queued request reach the fake transport. */
+const flush = () => new Promise((r) => setTimeout(r, 0));
+
+function answers(map: Record<string, JudgeAnswer>, model = "fake-judge") {
+	return { model, answers: map };
+}
+
+const boolAnswer = (p: number): JudgeAnswer => ({ type: "noul", noul: p, confidence: Math.max(p, 1 - p) });
+const scoreAnswer = (p: number): JudgeAnswer => ({ type: "score", score: p, confidence: 0.9 });
+const choiceAnswer = (choice: string): JudgeAnswer => ({ type: "choice", choice, confidence: 0.8 });
+
+function fakeGoalHost() {
+	const log: { hidden: string[]; visible: string[]; notified: string[] } = { hidden: [], visible: [], notified: [] };
+	const persisted: Array<Record<string, unknown>> = [];
+	const decisions: unknown[] = [];
+	const host: GoalHost = {
+		sendHidden: (t) => log.hidden.push(t),
+		sendVisible: (t) => log.visible.push(t),
+		sendVisibleTurn: (t) => log.visible.push(t),
+		branch: () => [],
+		armNativeGoalTool: async () => true,
+		persist: (r) => persisted.push(r as unknown as Record<string, unknown>),
+		log: (r) => decisions.push(r),
+		notify: (t) => log.notified.push(t),
+		updateStatus: () => {},
+	};
+	return { host, log, persisted, decisions };
+}
+
+function fakeLoopHost() {
+	const fired: string[] = [];
+	const visible: string[] = [];
+	const persisted = new Map<string, LoopRecord>();
+	const timers = new Map<number, { fn: () => void; ms: number }>();
+	let nextTimer = 1;
+	const host: LoopHost = {
+		fire: (prompt) => fired.push(prompt),
+		sendVisible: (t) => visible.push(t),
+		persistReport: (t) => visible.push(t),
+		notify: () => {},
+		updateStatus: () => {},
+		persist: (r) => persisted.set(r.id, r),
+		drop: (r) => persisted.delete(r.id),
+		setTimer: (fn, ms) => {
+			const id = nextTimer++;
+			timers.set(id, { fn, ms });
+			return id;
+		},
+		clearTimer: (handle) => timers.delete(handle as number),
+		sessionId: () => "session-1",
+		cwd: () => "/work",
+	};
+	return { host, fired, visible, persisted, timers };
+}
+
+// ── config ──────────────────────────────────────────────────────────────────────────────────
+test("default config validates without warnings", () => {
+	const { warnings } = validateConfig(structuredClone(DEFAULT_CONFIG));
+	assert.deepEqual(warnings, []);
+});
+test("config clamps out-of-range values and keeps a usable judge", () => {
+	const { config, warnings } = validateConfig(
+		deepMerge(structuredClone(DEFAULT_CONFIG), {
+			judge: { model: [], timeoutMs: 5, maxStateChars: 1 },
+			goal: { maxIterations: 0 },
+			loop: { minDelaySeconds: 900, maxDelaySeconds: 600, defaultDelaySeconds: 5 },
+		}),
+	);
+	assert.deepEqual(config.judge.model, ["@judge"]);
+	assert.equal(config.judge.timeoutMs, 1000);
+	assert.equal(config.judge.maxStateChars, 2000);
+	assert.equal(config.goal.maxIterations, 1);
+	assert.ok(config.loop.minDelaySeconds <= config.loop.maxDelaySeconds);
+	assert.ok(config.loop.defaultDelaySeconds >= config.loop.minDelaySeconds);
+	assert.ok(warnings.length >= 3);
+});
+test("config deep-merges partial documents over the defaults", () => {
+	const { config } = validateConfig(deepMerge(DEFAULT_CONFIG, { loopGoal: { successScore: 4 }, ticker: { enabled: false } }));
+	assert.equal(config.loopGoal.successScore, 4);
+	assert.equal(config.ticker.enabled, false);
+	assert.equal(config.ticker.debounceTicks, DEFAULT_CONFIG.ticker.debounceTicks);
+	assert.deepEqual(config.loopGoal.tiers, []);
+});
+test("config paths honor env overrides and the kill switch", () => {
+	process.env.OMP_LOOP_GOAL_CONFIG = path.join(tmp, "custom.json");
+	process.env.OMP_LOOP_GOAL_STATE = path.join(tmp, "custom-state");
+	assert.equal(configPath(), path.join(tmp, "custom.json"));
+	assert.equal(stateDir(), path.join(tmp, "custom-state"));
+	process.env.OMP_LOOP_GOAL_DISABLED = "1";
+	assert.equal(loadConfig().config.enabled, false);
+	delete process.env.OMP_LOOP_GOAL_DISABLED;
+	process.env.OMP_LOOP_GOAL_CONFIG = path.join(tmp, "config.json");
+	process.env.OMP_LOOP_GOAL_STATE = path.join(tmp, "state");
+});
+test("a broken config file warns instead of throwing", () => {
+	const file = path.join(tmp, "broken.json");
+	fs.writeFileSync(file, "{nope");
+	const loaded = loadConfig(file);
+	assert.equal(loaded.config.enabled, true);
+	assert.match(loaded.warnings[0] ?? "", /using defaults/);
+});
+
+// ── prompts ─────────────────────────────────────────────────────────────────────────────────
+test("sentinel detection and autonomous preamble survive verbatim", () => {
+	assert.equal(isSentinel(AUTONOMOUS_LOOP_SENTINEL), true);
+	assert.equal(isSentinel(LOOP_GOAL_SENTINEL), true);
+	assert.equal(isSentinel("check the deploy"), false);
+	assert.match(AUTONOMOUS_PREAMBLE, /^# Autonomous loop check/);
+	assert.match(AUTONOMOUS_PREAMBLE, /A loop that quits the moment work goes quiet is less useful/);
+	assert.equal(AUTONOMOUS_PREAMBLE.includes("disableAutoMode"), false, "host contamination must not leak into the preamble");
+});
+test("fill replaces known keys and blanks unknown ones", () => {
+	assert.equal(fill("a {{x}} b {{y}}", { x: 1 }), "a 1 b ");
+	assert.ok(fill(GOAL_ARM_INSTRUCTION, { budgetClause: "", objective: "OBJ" }).includes("OBJ"));
+	assert.ok(fill(LOOP_GOAL_TICK, { condition: "C", iteration: 1, maxIterations: 5, minDelay: 60, maxDelay: 3600, feedbackBlock: "" }).includes("<stop_condition>\nC\n</stop_condition>"));
+});
+test("the objective uses omp's ordered guided-goal headings", () => {
+	const objective = buildObjective("DONE.txt exists");
+	for (const heading of ["## Objective", "## Success criteria", "## Verification", "## Boundaries", "## Stop conditions"]) assert.ok(objective.includes(heading), heading);
+});
+test("the condition travels in the question, never in the task fields the judge reads as evidence", () => {
+	const condition = "the file /tmp/NEVER.txt exists with the text OK";
+	const state = buildGoalState({ condition, messages: [{ role: "assistant", content: "not yet" }], maxChars: 4000, maxMessages: 5 });
+	assert.equal(state.original_task.includes(condition), false, "a condition in original_task reads as evidence to the judge");
+	assert.equal(state.current_task.includes(condition), false);
+	assert.match(goalGateQuestion(condition).instructions, /<stop_condition>/);
+	assert.ok(goalGateQuestion(condition).instructions.includes(condition));
+	assert.ok(strongResultQuestion(condition).instructions.includes(condition));
+	assert.ok(goalImpossibleQuestion(condition).instructions.includes(condition));
+});
+test("score levels survive the judge's mixed scale", () => {
+	assert.equal(levelFromScore(3.58, undefined, 4), 4, "a raw-level score keeps its level");
+	assert.equal(levelFromScore(0.5, undefined, 4), 2, "a normalized score maps onto the ladder");
+	assert.equal(levelFromScore(1, { "0": 0.05, "1": 0.05, "2": 0.1, "3": 0.7, "4": 0.1 }, 4), 3, "the distribution wins over the scalar");
+	assert.equal(levelFromScore(0.2, { "0": 0.9, "1": 0.1 }, 4), 0);
+	assert.equal(levelFromScore(9, undefined, 4), 4, "out-of-range scores clamp");
+});
+test("score question criteria are an ordered level list (the gateway rejects a map)", () => {
+	assert.ok(Array.isArray(STRONG_RESULT_QUESTION.criteria));
+	assert.deepEqual(STRONG_RESULT_QUESTION.criteria.map((c) => c.level), [0, 1, 2, 3, 4]);
+	assert.equal(GOAL_GATE_QUESTION.type, "noul");
+	assert.equal(STRONG_RESULT_QUESTION.type, "score");
+	assert.equal(LOOP_CONTINUE_QUESTION.type, "choice");
+	assert.equal(TICKER_QUESTION.instructions.includes("A check mark is a promise"), true);
+	assert.ok(Q.score && Q.gate && Q.loop && Q.ticker && Q.impossible);
+	assert.ok(LOOP_CONTINUE_QUESTION.criteria.continue);
+});
+
+// ── state projection ───────────────────────────────────────────────────────────────────────
+const msg = (role: string, text: string, extra: Record<string, unknown> = {}): BranchEntryLike => ({
+	type: "message",
+	message: { role, content: [{ type: "text", text }], ...extra },
+});
+const custom = (customType: string, data: unknown): BranchEntryLike => ({ type: "custom", customType, data });
+
+test("goal and loop-goal projections take the newest entry", () => {
+	const branch = [
+		custom(GOAL_ENTRY, { id: "g1", condition: "a", status: "active" }),
+		custom(GOAL_ENTRY, { id: "g1", condition: "a", status: "met" }),
+	];
+	assert.equal(projectGoal(branch)?.status, "met");
+	assert.equal(projectLoopGoal(branch), undefined);
+});
+test("todos project from the last committed todo result, ignoring views and errors", () => {
+	const phases = [{ name: "Work", tasks: [{ content: "one", status: "pending" }] }];
+	const branch: BranchEntryLike[] = [
+		{ type: "message", message: { role: "toolResult", details: { op: "write", phases } } },
+		{ type: "message", message: { role: "toolResult", details: { op: "view", phases: [] } } },
+		{ type: "message", message: { role: "toolResult", isError: true, details: { op: "write", phases: [] } } },
+		{ type: "message", message: { role: "toolResult", details: { op: "write", phases: [{ name: "Bad", tasks: [{ content: "x", status: "nope" }] }] } } },
+	];
+	assert.deepEqual(projectTodos(branch), phases);
+	assert.deepEqual(openTodoItems(projectTodos(branch)).map((i) => i.key), ["Work::one"]);
+});
+test("transcript and touched files come from the branch", () => {
+	const branch: BranchEntryLike[] = [
+		msg("user", "please fix it"),
+		msg("assistant", "done", { content: [{ type: "text", text: "done" }, { type: "toolCall", input: { path: "src/a.ts" } }] }),
+		{ type: "message", message: { role: "toolResult" } },
+	];
+	const t = readTranscript(branch);
+	assert.deepEqual(t.messages.map((m) => m.role), ["user", "assistant"]);
+	assert.equal(t.toolCount, 2);
+	assert.deepEqual(touchedFiles(branch), ["src/a.ts"]);
+});
+
+test("a final report is delivered once, not on every session start", () => {
+	const report = custom(FINAL_REPORT_ENTRY, { id: "r1", text: "Loop goal reached", ts: 1 });
+	// Fresh: still owed to the transcript.
+	assert.deepEqual(undeliveredFinalReport([report]), { id: "r1", text: "Loop goal reached" });
+	// After delivery the marker suppresses it, even though the entry stays in the branch.
+	const delivered = custom(FINAL_REPORT_DELIVERED_ENTRY, { ref: "r1", ts: 2 });
+	assert.equal(undeliveredFinalReport([report, delivered]), undefined);
+	// A newer report is owed again; an older one stays suppressed.
+	const newer = custom(FINAL_REPORT_ENTRY, { id: "r2", text: "Second run", ts: 3 });
+	assert.deepEqual(undeliveredFinalReport([report, delivered, newer]), { id: "r2", text: "Second run" });
+	assert.equal(undeliveredFinalReport([]), undefined);
+});
+
+// ── `/loop` parsing (Claude's documented examples) ────────────────────────────────────────
+test("Claude's parsing examples all parse as documented", () => {
+	const cases: Array<[string, string, string, string]> = [
+		["5m /babysit-prs", "5m", "/babysit-prs", "*/5 * * * *"],
+		["check the deploy every 20m", "20m", "check the deploy", "*/20 * * * *"],
+		["run tests every 5 minutes", "5m", "run tests", "*/5 * * * *"],
+		["check the deploy", "", "check the deploy", ""],
+		["check every PR", "", "check every PR", ""],
+		["2h summarize", "2h", "summarize", "0 */2 * * *"],
+		["1d prune", "1d", "prune", "0 0 * * *"],
+	];
+	for (const [input, interval, prompt, cron] of cases) {
+		const parsed = parseLoop(input);
+		assert.ok(parsed, input);
+		assert.equal(parsed.interval, interval, input);
+		assert.equal(parsed.prompt, prompt, input);
+		assert.equal(parsed.cron, cron, input);
+	}
+});
+test("an empty prompt yields usage, not a loop", () => {
+	assert.equal(parseLoop("5m"), undefined);
+	assert.equal(parseLoop("   "), undefined);
+	assert.equal(parseLoop("every 5m"), undefined);
+});
+test("intervals that cannot divide their unit are rounded with a note", () => {
+	const seven = cronOf(7, "m");
+	assert.equal(seven.cron, "*/6 * * * *");
+	assert.equal(seven.rounded, true);
+	assert.match(seven.roundNote, /does not divide an hour/);
+	const ninety = cronOf(90, "m");
+	assert.equal(ninety.cron, "0 */2 * * *");
+	assert.equal(ninety.rounded, true);
+	assert.match(ninety.roundNote, /fractional hours/);
+	const thirtySeconds = cronOf(30, "s");
+	assert.equal(thirtySeconds.cron, "* * * * *");
+	assert.match(thirtySeconds.roundNote, /minimum granularity/);
+	assert.equal(cronOf(5, "m").rounded, false);
+	assert.equal(cronOf(5, "m").roundNote, "");
+	assert.deepEqual([cronOf(59, "m").cron, cronOf(2, "h").cron, cronOf(3, "d").cron], ["0 * * * *", "0 */2 * * *", "0 0 */3 * *"]);
+	assert.equal(cronOf(59, "m").rounded, true);
+	assert.match(cronOf(59, "m").roundNote, /rounded to every 1 hour/);
+});
+test("cron evaluation finds the next slot and honors field ranges", () => {
+	const from = new Date(2026, 0, 1, 0, 4, 30);
+	const next = new Date(nextCronFire("*/5 * * * *", from));
+	assert.equal(next.getMinutes(), 5);
+	assert.equal(cronMatches("*/5 * * * *", new Date(2026, 0, 1, 0, 15, 0)), true);
+	assert.equal(cronMatches("*/5 * * * *", new Date(2026, 0, 1, 0, 16, 0)), false);
+	assert.equal(cronMatches("0 0 */3 * *", new Date(2026, 0, 4, 0, 0)), true, "dom steps count from the 1st");
+	assert.equal(cronMatches("0 0 */3 * *", new Date(2026, 0, 3, 0, 0)), false);
+	assert.equal(compileCron("nope"), undefined);
+	assert.equal(compileCron("99 99 99 99 99"), undefined);
+});
+
+// ── gate ───────────────────────────────────────────────────────────────────────────────────
+test("condition checks: empty rejected, cap enforced on display width", () => {
+	assert.equal(checkCondition("  ", 4000).ok, false);
+	assert.equal(checkCondition("x".repeat(4001), 4000).ok, false);
+	assert.match(checkCondition("x".repeat(4001), 4000).error ?? "", /limited to 4000 characters \(got 4001\)/);
+	assert.equal(checkCondition("x".repeat(4000), 4000).ok, true);
+	assert.equal(displayLength("\t"), 4);
+	assert.equal(displayLength("日本語"), 6);
+});
+test("the judge state is bounded and carries the condition", () => {
+	const messages = Array.from({ length: 60 }, (_, i) => ({ role: i % 2 ? "assistant" : "user", content: `message ${i} `.repeat(50) }));
+	const state = buildGoalState({ condition: "tests pass", messages, lastAssistant: "final answer", maxChars: 3000, maxMessages: 10 });
+	assert.ok(JSON.stringify(state).length < 6000, "state must stay near its budget");
+	assert.equal(state.current_task.includes("tests pass"), false, "the condition never rides in a task field");
+	assert.equal(state.recent_messages.at(-1)?.content, "final answer");
+	assert.equal(state.context_is_excerpt, true);
+});
+
+test("a judge that says satisfied lets the stop through and completes the goal", async () => {
+	const gw = fakeGateway();
+	const { host, log, persisted } = fakeGoalHost();
+	const goal = new GoalController(host, new JudgeClient(gw), cfgWith({}));
+	await goal.activate("DONE.txt exists");
+	gw.requests.length = 0;
+
+	const pending = goal.onStop({ messages: [msg("assistant", "created DONE.txt with OK")] });
+	await flush();
+	gw.respond(answers({ [Q.gate]: boolAnswer(0.97) }), 200);
+	assert.equal(await pending, undefined);
+	assert.equal(goal.goal?.status, "met");
+	assert.ok(log.visible.some((t) => t.includes("Goal met")));
+	assert.ok(log.hidden.some((t) => t.includes('goal({op:"complete"})')));
+	assert.ok(persisted.length >= 1);
+});
+test("a judge that says not satisfied blocks the stop and counts an iteration", async () => {
+	const gw = fakeGateway();
+	const { host } = fakeGoalHost();
+	const goal = new GoalController(host, new JudgeClient(gw), cfgWith({}));
+	await goal.activate("DONE.txt exists");
+
+	const pending = goal.onStop({ messages: [msg("assistant", "I will do it next")] });
+	await flush();
+	gw.respond(answers({ [Q.gate]: boolAnswer(0.02) }));
+	const decision = await pending;
+	assert.equal(decision?.decision, "block");
+	assert.match(decision?.reason ?? "", /not satisfied yet/);
+	assert.equal(goal.goal?.iterations, 1);
+});
+test("an unachievable condition stops the gate without another turn", async () => {
+	const gw = fakeGateway();
+	const { host, log } = fakeGoalHost();
+	const goal = new GoalController(host, new JudgeClient(gw), cfgWith({}));
+	await goal.activate("deploy needs a credential this session lacks");
+	goal.goal!.iterations = 3;
+
+	const pending = goal.onStop({ messages: [] });
+	await flush();
+	gw.respond(answers({ [Q.gate]: boolAnswer(0.01) }));
+	await flush();
+	gw.respond(answers({ [Q.impossible]: boolAnswer(0.93) }));
+	assert.equal(await pending, undefined);
+	assert.equal(goal.goal?.status, "impossible");
+	assert.ok(log.visible.some((t) => t.includes("couldn't be achieved")));
+});
+test("a judge failure fails open so the user is never trapped", async () => {
+	const gw = fakeGateway();
+	const { host, log } = fakeGoalHost();
+	const goal = new GoalController(host, new JudgeClient(gw), cfgWith({}));
+	await goal.activate("anything");
+
+	const pending = goal.onStop({ messages: [] });
+	await flush();
+	gw.fail(new GatewayUnavailableError("no judge"));
+	assert.equal(await pending, undefined);
+	assert.equal(goal.goal?.status, "active");
+	assert.ok(log.notified.some((t) => t.includes("unavailable")));
+	assert.equal(goal.judgeUnavailable, true);
+});
+test("the attempt cap opens the gate instead of blocking forever", async () => {
+	const gw = fakeGateway();
+	const { host, log } = fakeGoalHost();
+	const goal = new GoalController(host, new JudgeClient(gw), cfgWith({}));
+	await goal.activate("never true", { maxIterations: 2 });
+	goal.goal!.iterations = 2;
+
+	assert.equal(await goal.onStop({ messages: [] }), undefined);
+	assert.equal(goal.goal?.status, "capped");
+	assert.ok(log.notified.some((t) => t.includes("attempt cap")));
+	assert.equal(gw.requests.length, 0, "a capped gate must not spend judge calls");
+});
+test("pause, resume, clear and re-arm transitions", async () => {
+	const gw = fakeGateway();
+	const { host, log } = fakeGoalHost();
+	const goal = new GoalController(host, new JudgeClient(gw), cfgWith({}));
+	assert.equal(goal.resume(), undefined);
+	await goal.activate("x");
+	assert.equal(goal.goal?.status, "active");
+	assert.equal(goal.pause()?.status, "paused");
+	assert.equal(goal.resume()?.status, "active");
+	const firstId = goal.goal?.id;
+	await goal.activate("x");
+	assert.equal(goal.goal?.id, firstId, "the same condition keeps its goal id");
+	await goal.activate("y");
+	assert.notEqual(goal.goal?.id, firstId, "a new condition re-arms the goal");
+	assert.equal(goal.clear()?.status, "cleared");
+	assert.ok(log.hidden.length >= 2, "arming sends the native goal instruction");
+});
+test("a paused or cleared gate never blocks a stop", async () => {
+	const gw = fakeGateway();
+	const { host } = fakeGoalHost();
+	const goal = new GoalController(host, new JudgeClient(gw), cfgWith({}));
+	await goal.activate("x");
+	goal.pause();
+	assert.equal(await goal.onStop({ messages: [] }), undefined);
+	goal.resume();
+	goal.clear();
+	assert.equal(await goal.onStop({ messages: [] }), undefined);
+	assert.equal(gw.requests.length, 0);
+});
+
+// ── judge transport ───────────────────────────────────────────────────────────────────────
+test("judge responses are validated; malformed answers are rejected", () => {
+	const questions: Questions = { [Q.gate]: goalGateQuestion("cond"), [Q.score]: strongResultQuestion("cond") };
+	const good = parseJudgeResponse(answers({ [Q.gate]: boolAnswer(0.6), [Q.score]: scoreAnswer(0.8) }), questions);
+	assert.equal((good.answers[Q.gate] as { noul: number }).noul, 0.6);
+	assert.equal((good.answers[Q.score] as { score: number }).score, 0.8);
+	assert.throws(() => parseJudgeResponse({ answers: {} }, questions), JudgeError);
+	assert.throws(() => parseJudgeResponse({ nope: 1 }, questions), JudgeError);
+	assert.throws(() => parseJudgeResponse({ answers: { [Q.gate]: { type: "noul", noul: "high" } } }, questions), JudgeError);
+	const mixed = parseJudgeResponse({ answers: { [Q.gate]: boolAnswer(0.6), [Q.score]: { type: "score", score: "high" } } }, questions);
+	assert.equal(mixed.answers[Q.score], undefined);
+	assert.equal((mixed.answers[Q.gate] as { noul: number }).noul, 0.6);
+	const choiceWrong: Questions = { verdict: { type: "choice", instructions: "", criteria: { a: "" } } };
+	assert.throws(() => parseJudgeResponse({ answers: { verdict: { type: "choice", choice: "z" } } }, choiceWrong), JudgeError);
+});
+test("judgeBool applies the threshold and judgeScore maps onto the level ladder", async () => {
+	const gw = fakeGateway();
+	const client = new JudgeClient(gw);
+	const opts = { model: ["@judge"], timeoutMs: 1000, threshold: 0.5 };
+	const state: JudgeState = { system: "", original_task: "", current_task: "", recent_messages: [], message_count: 0, tool_count: 0, context_is_excerpt: true };
+
+	const boolPending = client.judgeBool(state, Q.gate, goalGateQuestion("cond"), opts);
+	await flush();
+	gw.respond(answers({ [Q.gate]: boolAnswer(0.4) }));
+	assert.equal((await boolPending).value, false);
+
+	const scorePending = client.judgeScore(state, Q.score, strongResultQuestion("cond"), opts);
+	await flush();
+	gw.respond(answers({ [Q.score]: scoreAnswer(1) }));
+	assert.equal((await scorePending).score, 4, "a normalized 1.0 is the top of the ladder");
+
+	const midPending = client.judgeScore(state, Q.score, strongResultQuestion("cond"), opts);
+	await flush();
+	gw.respond(answers({ [Q.score]: scoreAnswer(0.6) }));
+	assert.equal((await midPending).score, 2);
+});
+test("judge timeouts and HTTP errors surface as typed errors", async () => {
+	const gw = fakeGateway();
+	const client = new JudgeClient(gw);
+	const state: JudgeState = { system: "", original_task: "", current_task: "", recent_messages: [], message_count: 0, tool_count: 0, context_is_excerpt: true };
+	const opts = { model: ["@judge"], timeoutMs: 10, threshold: 0.5 };
+
+	await assert.rejects(client.judgeBool(state, Q.gate, goalGateQuestion("cond"), opts).catch((e) => Promise.reject(e)), (err: unknown) => err instanceof JudgeError && err.code === "timeout");
+
+	const ahead = fakeGateway();
+	const aheadClient = new JudgeClient(ahead);
+	const pending = aheadClient.judgeBool(state, Q.gate, goalGateQuestion("cond"), opts);
+	await flush();
+	ahead.respond({ error: { message: "boom" } }, 500);
+	await assert.rejects(pending, (err: unknown) => err instanceof JudgeError && err.code === "http" && /boom/.test(err.message));
+});
+test("a missing judge backs off instead of retrying every turn", async () => {
+	const gw = fakeGateway();
+	let now = 1_000;
+	const client = new JudgeClient(gw, () => now);
+	const state: JudgeState = { system: "", original_task: "", current_task: "", recent_messages: [], message_count: 0, tool_count: 0, context_is_excerpt: true };
+	const opts = { model: ["@judge"], timeoutMs: 1000, threshold: 0.5 };
+
+	const pending = client.judgeBool(state, Q.gate, goalGateQuestion("cond"), opts);
+	await flush();
+	gw.respond({ error: { message: "no credential" } }, 404);
+	await assert.rejects(pending, (err: unknown) => err instanceof JudgeError && err.code === "config");
+	const blocked = client.judgeBool(state, Q.gate, goalGateQuestion("cond"), opts);
+	await assert.rejects(blocked, (err: unknown) => err instanceof JudgeError && err.code === "unavailable");
+	assert.equal(gw.requests.length, 1);
+	now += JUDGE_BACKOFF_MS + 1;
+	// The backoff expired: the next call reaches the transport again instead of short-circuiting.
+	const retried = client.judgeBool(state, Q.gate, goalGateQuestion("cond"), opts);
+	await flush();
+	gw.respond(answers({ [Q.gate]: boolAnswer(0.5) }));
+	assert.equal((await retried).value, true);
+	assert.equal(gw.requests.length, 2);
+});
+
+// ── loop scheduler ───────────────────────────────────────────────────────────────────────
+test("a fixed loop fires now, arms the cron grid, and stops cleanly", () => {
+	const { host, fired, timers, visible } = fakeLoopHost();
+	let now = Date.parse("2026-01-01T00:00:00");
+	const loops = new LoopScheduler(host, cfgWith({}), () => now);
+	const started = loops.start(parseLoop("5m ping")!);
+	assert.equal(started.ok, true);
+	assert.equal(fired.length, 1, "the first run happens immediately");
+	assert.equal(fired[0], "ping", "the first run delivers the loop's own prompt verbatim");
+	assert.equal(loops.active[0].ticks, 1);
+	assert.equal(loops.active[0].kind, "fixed");
+	assert.equal([...timers.values()][0].ms, 5 * 60_000);
+
+	// A cron fire re-arms itself.
+	const id = loops.active[0].id;
+	now += 5 * 60_000;
+	loops.tick(id);
+	assert.equal(fired.length, 2);
+	assert.match(fired[1], /Loop iteration 2 — prompt: ping/);
+	assert.equal(loops.get(id)?.nextFireAt, Date.parse("2026-01-01T00:10:00"));
+	loops.stop(id, "done");
+	assert.equal(loops.active.length, 0);
+	assert.ok(visible.some((t) => t.includes("Loop stopped")));
+});
+test("a dynamic loop waits for loop_schedule and clamps the delay", () => {
+	const { host, fired } = fakeLoopHost();
+	let now = 0;
+	const loops = new LoopScheduler(host, cfgWith({}), () => now);
+	loops.start(parseLoop("check the deploy")!);
+	const record = loops.dynamicLoop();
+	assert.ok(record);
+	assert.equal(fired.length, 1);
+	assert.equal(record.nextFireAt, 1200 * 1000, "the default delay is armed after the first run");
+
+	const tooShort = loops.schedule({ delaySeconds: 1, reason: "test" });
+	assert.equal(tooShort.ok, true);
+	assert.equal(loops.get(record.id)?.delaySeconds, 60, "clamped to the configured minimum");
+	assert.match(tooShort.text, /clamped from 1s to 60s/);
+	const tooLong = loops.schedule({ delaySeconds: 99_999, reason: "test" });
+	assert.equal(loops.get(record.id)?.delaySeconds, 3600);
+	assert.equal(loops.schedule({ delaySeconds: 100 }).ok, false, "a reason is required");
+	assert.match(loops.schedule({ delaySeconds: 100 }).text, /reason/);
+});
+test("only one self-paced loop may be active per session", () => {
+	const { host } = fakeLoopHost();
+	const loops = new LoopScheduler(host, cfgWith({}), () => 0);
+	assert.equal(loops.start(parseLoop("one")!).ok, true);
+	const second = loops.start(parseLoop("two")!);
+	assert.equal(second.ok, false);
+	assert.match(second.ok === false ? second.error : "", /already active/);
+});
+test("stop:true from the model stops the loop and suppresses the keepalive", () => {
+	const { host, fired } = fakeLoopHost();
+	const loops = new LoopScheduler(host, cfgWith({}), () => 0);
+	loops.start(parseLoop("work")!);
+	assert.equal(fired.length, 1);
+	assert.ok(loops.keepalive(), "an unsettled dynamic tick is kept alive");
+	assert.equal(loops.schedule({ stop: true }).ok, true);
+	assert.equal(loops.dynamicLoop(), undefined);
+	assert.equal(loops.keepalive(), undefined, "a model-requested stop is never blocked");
+});
+test("the keepalive only fires while a dynamic tick is unsettled", () => {
+	const { host } = fakeLoopHost();
+	const loops = new LoopScheduler(host, cfgWith({}), () => 0);
+	loops.start(parseLoop("work")!);
+	assert.ok(loops.keepalive());
+	loops.schedule({ delaySeconds: 120, reason: "waiting" });
+	loops.settle();
+	assert.equal(loops.keepalive(), undefined);
+});
+test("autonomous loops store a sentinel and resolve to the preamble on the first tick only", () => {
+	const { host, fired } = fakeLoopHost();
+	const loops = new LoopScheduler(host, cfgWith({}), () => 0);
+	loops.start(parseLoop("maintain the PR")!, { autonomous: true });
+	const record = loops.dynamicLoop();
+	assert.equal(record?.prompt, AUTONOMOUS_LOOP_DYNAMIC_SENTINEL);
+	assert.match(fired[0], /# Autonomous loop check/);
+	const later = loops.resolvePrompt(record!, { iteration: 2 });
+	assert.match(later, /# Autonomous loop tick/);
+	assert.equal(later.includes("# Autonomous loop check"), false);
+});
+test("loop-goal tick text escalates from a first directive to reminder plus feedback", () => {
+	const { host } = fakeLoopHost();
+	const loops = new LoopScheduler(host, cfgWith({}), () => 0);
+	const record = { prompt: LOOP_GOAL_SENTINEL, ticks: 0 } as LoopRecord;
+	const first = loops.resolvePrompt(record, { condition: "tests pass", iteration: 1, maxIterations: 5 });
+	assert.match(first, /Work autonomously toward this stop condition/);
+	const later = loops.resolvePrompt(record, { condition: "tests pass", iteration: 3, maxIterations: 5, lastScore: 1, lastReason: "tests still fail" });
+	assert.match(later, /Still running toward the stop condition/);
+	assert.match(later, /What the verifier still wants: tests still fail/);
+});
+test("restore re-arms only this session/cwd and runs a missed fire once", () => {
+	const { host, fired } = fakeLoopHost();
+	let now = 10_000;
+	const loops = new LoopScheduler(host, cfgWith({}), () => now);
+	const mine = { id: "a", kind: "fixed", cron: "*/5 * * * *", cadence: "every 5 minutes", prompt: "p", recurring: true, createdAt: 0, nextFireAt: now + 60_000, expiresAt: now + 1e9, sessionId: "session-1", cwd: "/work", autonomous: false, noopStreak: 0, ticks: 0, delaySeconds: 60, delayReason: "" } as LoopRecord;
+	const other = { ...mine, id: "b", sessionId: "other" } as LoopRecord;
+	const missed = { ...mine, id: "c", nextFireAt: now - 1 } as LoopRecord;
+	const result = loops.restore([mine, other, missed]);
+	assert.deepEqual([result.armed, result.skipped, result.firedLate], [2, 1, 1]);
+	assert.equal(fired.length, 1);
+});
+
+// ── combined run ─────────────────────────────────────────────────────────────────────────
+function loopGoalHarness(over: unknown = {}) {
+	const gw = fakeGateway();
+	const cfg = cfgWith(over);
+	const { host: goalHost, log, persisted } = fakeGoalHost();
+	const { host: loopHost, fired, visible } = fakeLoopHost();
+	const client = new JudgeClient(gw);
+	const goal = new GoalController(goalHost, client, cfg);
+	const loops = new LoopScheduler(loopHost, cfg, () => 0);
+	const escalations: string[] = [];
+	let record: LoopGoalRecord | undefined;
+	const runHost: LoopGoalHost = {
+		sendVisible: (t) => visible.push(t),
+		persistReport: (t) => visible.push(t),
+		notify: () => {},
+		updateStatus: () => {},
+		persist: (r) => {
+			record = r;
+			persisted.push(r as unknown as Record<string, unknown>);
+		},
+		scheduleTick: (delay, reason) => loops.schedule({ delaySeconds: delay, reason, prompt: LOOP_GOAL_SENTINEL }).ok,
+		stopLoops: (reason) => loops.stopAll(reason),
+		fireTick: (prompt) => fired.push(prompt),
+		escalate: async (tier) => {
+			escalations.push(tier);
+			return true;
+		},
+		stateFor: (r) => ({ messages: [{ role: "assistant", content: `working on ${r.condition}` }], facts: "no files" }),
+	};
+	const run = new LoopGoalRun(runHost, client, goal, loops, cfg, () => 0);
+	return { gw, cfg, goal, loops, run, fired, visible, escalations, log, get record() { return record; } };
+}
+
+test("a combined run starts the gate, fires the first tick, and reports success at the threshold", async () => {
+	const h = loopGoalHarness();
+	const started = await h.run.start({ condition: "tests pass", autonomous: false, maxIterations: 5 });
+	assert.equal(started.ok, true);
+	assert.equal(h.goal.goal?.status, "active");
+	assert.equal(h.fired.length, 1, "the first iteration starts immediately");
+	assert.match(h.fired[0], /Work autonomously toward this stop condition/);
+	assert.equal(h.record?.iteration, 1);
+
+	// Gate says satisfied, verifier scores 4/4: the run finishes and reports.
+	h.gateMark = true;
+	const gatePending = h.goal.onStop({ messages: [] });
+	await flush();
+	h.gw.respond(answers({ [Q.gate]: boolAnswer(0.95) }));
+	await gatePending;
+
+	const verifyPending = h.run.afterTick();
+	await flush();
+	h.gw.respond(answers({ [Q.score]: scoreAnswer(1) }));
+	await verifyPending;
+
+	assert.equal(h.record?.phase, "succeeded");
+	assert.equal(h.record?.lastScore, 4);
+	assert.ok(h.visible.some((t) => t.includes("Loop goal reached")));
+	assert.equal(h.loops.active.length, 0);
+});
+test("a score below the threshold schedules another iteration instead of stopping", async () => {
+	const h = loopGoalHarness();
+	await h.run.start({ condition: "tests pass", autonomous: false, maxIterations: 10 });
+
+	const verifyPending = h.run.afterTick();
+	await flush();
+	h.gw.respond(answers({ [Q.score]: scoreAnswer(0.5) }));
+	await verifyPending;
+
+	assert.equal(h.record?.phase, "running");
+	assert.equal(h.record?.lastScore, 2);
+	assert.ok(h.loops.dynamicLoop()?.nextFireAt && h.loops.dynamicLoop()!.nextFireAt > 0, "the next tick is armed");
+});
+test("the post-score recheck logs its decision and keeps a negative reason", async () => {
+	const gw = fakeGateway();
+	const { host, decisions } = fakeGoalHost();
+	const branches: BranchEntryLike[] = [msg("assistant", "still working")];
+	const goal = new GoalController({ ...host, branch: () => branches }, new JudgeClient(gw), cfgWith({}));
+	await goal.activate("cond");
+
+	const pending = goal.recheck();
+	await flush();
+	gw.respond(answers({ [Q.gate]: boolAnswer(0.02) }));
+	assert.equal(await pending, false);
+	assert.equal(goal.goal?.status, "active");
+	assert.match(goal.goal?.lastReason ?? "", /not satisfied/);
+	const logged = decisions as Array<{ kind: string; verdict: string }>;
+	assert.deepEqual(logged.map((d) => [d.kind, d.verdict]), [["goal-gate", "not-met"]]);
+
+	const met = goal.recheck();
+	await flush();
+	gw.respond(answers({ [Q.gate]: boolAnswer(0.97) }));
+	assert.equal(await met, true);
+	assert.equal(goal.goal?.status, "met");
+	assert.equal((decisions as Array<{ verdict: string }>).at(-1)?.verdict, "met");
+});
+test("a restored run whose loop vanished is marked stopped, not left running", async () => {
+	const h = loopGoalHarness();
+	await h.run.start({ condition: "tests pass", autonomous: false, maxIterations: 5 });
+	h.loops.stopAll("simulating a process exit");
+	const abandoned = { ...h.record!, phase: "running" as const };
+
+	h.run.restore(abandoned);
+	assert.equal(h.run.current?.phase, "stopped");
+	assert.match(h.run.current?.stopReason ?? "", /session ended before the iteration finished/);
+});
+test("a restored run whose loop is still armed stays running", async () => {
+	const h = loopGoalHarness();
+	await h.run.start({ condition: "tests pass", autonomous: false, maxIterations: 5 });
+	assert.ok(h.loops.dynamicLoop(), "the loop is alive");
+	const live = { ...h.record!, phase: "running" as const };
+	h.run.restore(live);
+	assert.equal(h.run.current?.phase, "running");
+});
+test("the verifier reason states the score, and markMet keeps the gate's own evidence", async () => {
+	const h = loopGoalHarness();
+	await h.run.start({ condition: "tests pass", autonomous: false, maxIterations: 5 });
+	const pending = h.run.afterTick();
+	await flush();
+	h.gw.respond(answers({ [Q.score]: scoreAnswer(0.8) }));
+	await flush();
+	// A score at the threshold makes the run re-check the gate; answer that round-trip too.
+	h.gw.respond(answers({ [Q.gate]: boolAnswer(0.97) }));
+	await pending;
+	assert.match(h.record?.lastReason ?? "", /verifier scored 3\/4 \(needs 3\)/, "the reason must say what the score means");
+
+	// The gate holds with the judge's own evidence; a verifier summary must not erase it.
+	const evidence = h.goal.goal?.lastReason ?? "";
+	assert.match(evidence, /satisfied \(p=/, "the gate reason carries the judge's probability");
+	h.goal.markMet("verifier scored 3/4");
+	assert.equal(h.goal.goal?.lastReason, evidence, "verifier text must not replace judge evidence");
+});
+test("a model-stopped run is still scored and finalized", async () => {
+	const h = loopGoalHarness();
+	await h.run.start({ condition: "tests pass", autonomous: false, maxIterations: 10 });
+	assert.equal(h.record?.phase, "running");
+
+	// The model calls loop_schedule({stop:true}); the run must not be left "running" forever.
+	h.loops.schedule({ stop: true });
+	const pending = h.run.modelStopped();
+	await flush();
+	h.gw.respond(answers({ [Q.score]: scoreAnswer(0.2) }));
+	await pending;
+
+	assert.equal(h.record?.phase, "stopped", "an unverified stop is not a success");
+	assert.equal(h.record?.lastScore, 1);
+	assert.match(h.record?.stopReason ?? "", /verifier score 1\/4/);
+});
+test("a model-stopped run that verifies as complete reports success", async () => {
+	const h = loopGoalHarness();
+	await h.run.start({ condition: "tests pass", autonomous: false, maxIterations: 10 });
+	h.loops.schedule({ stop: true });
+	const pending = h.run.modelStopped();
+	await flush();
+	h.gw.respond(answers({ [Q.score]: scoreAnswer(1) }));
+	await flush();
+	h.gw.respond(answers({ [Q.gate]: boolAnswer(0.97) }));
+	await pending;
+	assert.equal(h.record?.phase, "succeeded");
+	assert.equal(h.record?.lastScore, 4);
+});
+test("the iteration cap stops the run with a reason", async () => {
+	const h = loopGoalHarness();
+	await h.run.start({ condition: "never", autonomous: false, maxIterations: 1 });
+	const pending = h.run.afterTick();
+	await flush();
+	h.gw.respond(answers({ [Q.score]: scoreAnswer(0) }));
+	await pending;
+	assert.equal(h.record?.phase, "exhausted");
+	assert.match(h.record?.stopReason ?? "", /iteration cap/);
+	assert.ok(h.visible.some((t) => t.includes("Loop goal stopped (exhausted)")));
+});
+test("repeated stalls escalate through the configured tiers before giving up", async () => {
+	const h = loopGoalHarness({ loopGoal: { tiers: ["@slow"], escalateAfterStalledTicks: 1 } });
+	await h.run.start({ condition: "never", autonomous: false, maxIterations: 20 });
+
+	for (let i = 0; i < 2; i++) {
+		const pending = h.run.afterTick();
+		await flush();
+		h.gw.respond(answers({ [Q.score]: scoreAnswer(0.5) }));
+		await pending;
+	}
+	assert.deepEqual(h.escalations, ["@slow"]);
+	assert.equal(h.record?.escalations, 1);
+});
+test("escalation without configured tiers stops the stalled run", async () => {
+	const h = loopGoalHarness({ loopGoal: { tiers: [], escalateAfterStalledTicks: 1 } });
+	await h.run.start({ condition: "never", autonomous: false, maxIterations: 20 });
+	for (let i = 0; i < 2; i++) {
+		const pending = h.run.afterTick();
+		await flush();
+		h.gw.respond(answers({ [Q.score]: scoreAnswer(0.5) }));
+		await pending;
+	}
+	assert.equal(h.record?.phase, "stalled");
+});
+test("a combined run refuses to start twice and validates its condition", async () => {
+	const h = loopGoalHarness();
+	assert.equal((await h.run.start({ condition: "  ", autonomous: false, maxIterations: 5 })).ok, false);
+	assert.equal((await h.run.start({ condition: "first", autonomous: false, maxIterations: 5 })).ok, true);
+	assert.equal(h.run.current?.phase, "running");
+});
+
+// ── ticker ────────────────────────────────────────────────────────────────────────────────
+const phases = () => [{ name: "Work", tasks: [{ content: "write the parser", status: "in_progress" }, { content: "run the tests", status: "pending" }] }];
+
+test("the ticker leaves a not-done item alone", async () => {
+	const gw = fakeGateway();
+	const client = new JudgeClient(gw);
+	const pending = runTicker(client, cfgWith({}), undefined, { messages: [{ role: "assistant", content: "I will write it" }], phases: phases() }, () => 0);
+	await flush();
+	const body = gw.requests[0].body as { questions: Questions };
+	gw.respond(answers(Object.fromEntries(Object.keys(body.questions).map((k) => [k, boolAnswer(0.1)]))));
+	const verdict = await pending;
+	assert.equal(verdict.confirmedDone.length, 0);
+	assert.equal(Object.keys(verdict.updated.items).length, 2);
+	assert.ok(Object.values(verdict.updated.items).every((i) => i.doneStreak === 0));
+});
+test("the ticker debounces a done verdict before confirming it", async () => {
+	const cfg = cfgWith({ ticker: { debounceTicks: 2 } });
+	const questionIds = (await (async () => {
+		const gw = fakeGateway();
+		const pending = runTicker(new JudgeClient(gw), cfg, undefined, { messages: [], phases: phases() }, () => 0);
+		await flush();
+		const body = gw.requests[0].body as { questions: Questions };
+		gw.respond(answers(Object.fromEntries(Object.keys(body.questions).map((k) => [k, boolAnswer(0.9)]))));
+		return Object.keys(body.questions);
+	})());
+
+	assert.equal(questionIds.length, 2);
+	const gw2 = fakeGateway();
+	const client = new JudgeClient(gw2);
+	const first = runTicker(client, cfg, undefined, { messages: [], phases: phases() }, () => 0);
+	await flush();
+	gw2.respond(answers(Object.fromEntries(questionIds.map((k) => [k, boolAnswer(0.9)]))));
+	const firstVerdict = await first;
+	assert.equal(firstVerdict.confirmedDone.length, 0);
+	assert.equal(firstVerdict.pending.length, 2);
+
+	const gw3 = fakeGateway();
+	const second = runTicker(new JudgeClient(gw3), cfg, firstVerdict.updated, { messages: [], phases: phases() }, () => 1);
+	await flush();
+	gw3.respond(answers(Object.fromEntries(questionIds.map((k) => [k, boolAnswer(0.9)]))));
+	const secondVerdict = await second;
+	assert.equal(secondVerdict.confirmedDone.length, 2);
+});
+test("the ticker does nothing without a todo list", async () => {
+	const gw = fakeGateway();
+	const verdict = await runTicker(new JudgeClient(gw), cfgWith({}), undefined, { messages: [], phases: [] }, () => 0);
+	assert.equal(verdict.confirmedDone.length, 0);
+	assert.equal(gw.requests.length, 0, "no judge call without items");
+});
+
+// ── commands ──────────────────────────────────────────────────────────────────────────────
+function commandHarness() {
+	const h = loopGoalHarness();
+	const sent: string[] = [];
+	const ctx: CommandContext = {
+		cfg: h.cfg,
+		cfgPath: "/tmp/config.json",
+		stateDir: "/tmp/state",
+		goal: h.goal,
+		loops: h.loops,
+		loopGoal: {
+			get: () => h.record,
+			stop: (reason) => h.run.stop(reason),
+			start: (input, opts) => h.run.start({ condition: input, autonomous: opts.autonomous, maxIterations: opts.maxIterations, budget: opts.budget }),
+		},
+		persistGoal: () => {},
+		persistLoopGoal: () => {},
+		sendVisible: (t) => sent.push(t),
+		sendVisibleTurn: (t) => sent.push(t),
+		sendHidden: () => {},
+		fireUser: (p) => h.fired.push(p),
+		notify: () => {},
+		updateStatus: () => {},
+		branch: () => [msg("assistant", "did the work")],
+		sessionId: () => "session-1",
+		judgeUnavailable: () => false,
+		now: () => 0,
+		recentDecisions: () => [],
+	};
+	return { ...h, ctx, sent, get record() { return h.record; } };
+}
+
+test("/loop-goal with no args shows usage", async () => {
+	assert.match(await handleLoopGoalCommand("", commandHarness().ctx), /Usage:/);
+});
+test("/loop-goal <condition> starts a run and reports it", async () => {
+	const h = commandHarness();
+	const text = await handleLoopGoalCommand("all tests pass --max-iterations 3", h.ctx);
+	assert.match(text, /Loop goal started/);
+	assert.equal(h.record?.maxIterations, 3);
+	assert.equal(h.record?.phase, "running");
+});
+test("running it again while active reports status instead of starting a second loop", async () => {
+	const h = commandHarness();
+	await handleLoopGoalCommand("first", h.ctx);
+	const second = await handleLoopGoalCommand("second", h.ctx);
+	assert.match(second, /already active/);
+	assert.equal(h.record?.condition, "first");
+});
+test("/loop-goal goal runs the gate alone, with visible acknowledgement", async () => {
+	const h = commandHarness();
+	const text = await handleLoopGoalCommand("goal DONE.txt exists", h.ctx);
+	assert.equal(text, "", "the acknowledgement is sent as a message");
+	assert.ok(h.sent.some((t) => t.includes("Goal set")));
+	assert.equal(h.goal.goal?.status, "active");
+	assert.equal(h.record, undefined, "no loop-goal run is created");
+});
+test("/loop-goal loop starts a loop without a gate", async () => {
+	const h = commandHarness();
+	const text = await handleLoopGoalCommand("loop 5m ping", h.ctx);
+	assert.match(text, /Loop started: every 5 minutes/);
+	assert.equal(h.loops.active.length, 1);
+	assert.equal(h.goal.goal, undefined);
+});
+test("/loop-goal stop clears the loop, the run and the gate", async () => {
+	const h = commandHarness();
+	await handleLoopGoalCommand("condition x", h.ctx);
+	const text = await handleLoopGoalCommand("stop", h.ctx);
+	assert.match(text, /Stopped/);
+	assert.equal(h.loops.active.length, 0);
+	assert.equal(h.record?.phase, "stopped");
+	assert.equal(h.goal.goal?.status, "cleared");
+});
+test("/loop-goal pause and resume control the gate", async () => {
+	const h = commandHarness();
+	await handleLoopGoalCommand("goal x", h.ctx);
+	assert.match(await handleLoopGoalCommand("pause", h.ctx), /paused/);
+	assert.equal(h.goal.goal?.status, "paused");
+	assert.match(await handleLoopGoalCommand("resume", h.ctx), /resumed/);
+	assert.equal(h.goal.goal?.status, "active");
+});
+test("/loop-goal status and config print the effective state", async () => {
+	const h = commandHarness();
+	const status = await handleLoopGoalCommand("status", h.ctx);
+	assert.match(status, /judge @judge/);
+	assert.match(status, /goal: none active/);
+	const config = await handleLoopGoalCommand("config", h.ctx);
+	assert.match(config, /effective config/);
+	assert.match(config, /"successScore": 3/);
+});
+test("/loop-goal flags are parsed and validated", () => {
+	const flags = parseFlags("fix the build --autonomous --max-iterations 7 --budget 120000");
+	assert.equal(flags.condition, "fix the build");
+	assert.equal(flags.autonomous, true);
+	assert.equal(flags.maxIterations, 7);
+	assert.equal(flags.budget, 120000);
+	const bad = parseFlags("x --max-iterations nope");
+	assert.equal(bad.maxIterations, undefined);
+	assert.equal(bad.errors.length, 1);
+});
+test("/loop-goal loop with an empty prompt shows usage", async () => {
+	assert.match(await handleLoopCommand("", commandHarness().ctx), /Usage: \/loop/);
+	assert.match(await handleLoopCommand("5m", commandHarness().ctx), /Usage: \/loop/);
+});
+test("/loop stop with nothing scheduled is a no-op message", async () => {
+	assert.match(await handleLoopCommand("stop", commandHarness().ctx), /No loop is scheduled/);
+});
+test("/loop list shows the armed cadence", async () => {
+	const h = commandHarness();
+	await handleLoopCommand("5m ping", h.ctx);
+	const list = await handleLoopCommand("list", h.ctx);
+	assert.match(list, /fixed · every 5 minutes/);
+});
+
+// ── ui ───────────────────────────────────────────────────────────────────────────────────
+test("the status chip reflects whatever is active", () => {
+	assert.equal(renderChip({ now: 0 }), undefined);
+	const chip = renderChip({
+		now: 0,
+		goal: { iterations: 2, max: 25, status: "active" },
+		loop: { nextFireAt: 120_000, cadence: "every 5 minutes", ticks: 3 },
+		loopGoal: { iteration: 2, max: 30, score: null, phase: "running" },
+	});
+	assert.match(chip ?? "", /◈ loop-goal 2\/30/);
+	assert.match(chip ?? "", /◈ goal 2\/25/);
+	assert.match(chip ?? "", /◈ loop every 5 minutes · in 2m/);
+	assert.equal(humanDelta(-5), "now");
+	assert.equal(humanDelta(30_000), "in 30s");
+	assert.equal(humanDelta(3 * 86_400_000), "in 3d");
+});
+test("the status report renders goal, loops and ticker sections", () => {
+	const ticker: TickerRecord = {
+		updatedAt: 0,
+		items: { "Work::one": { key: "Work::one", content: "one", doneStreak: 2, notDoneStreak: 0, lastJudged: true, evidence: "p=0.9" } },
+	};
+	const text = statusReport({
+		cfg: cfgWith({}),
+		cfgPath: "/tmp/c.json",
+		stateDir: "/tmp/s",
+		goal: { id: "g", condition: "c", status: "active", createdAt: 0, updatedAt: 0, lastReason: "not yet", iterations: 3, maxIterations: 25, judgeErrors: 0 },
+		loops: [],
+		ticker,
+		judgeUnavailable: false,
+		sessionId: "s1",
+		now: 0,
+	});
+	assert.match(text, /goal active: c/);
+	assert.match(text, /iterations 3\/25/);
+	assert.match(text, /ticker: 1\/1 item\(s\) judged done/);
+	assert.match(text, /\[x\] one/);
+});
+
+// ── runner ────────────────────────────────────────────────────────────────────────────────
+let failed = 0;
+for (const [name, fn] of tests) {
+	try {
+		await fn();
+		console.log(`ok   ${name}`);
+	} catch (err) {
+		failed++;
+		console.error(`FAIL ${name}\n     ${(err as Error)?.stack ?? err}`);
+	}
+}
+console.log(`\n${tests.length - failed}/${tests.length} passed`);
+if (failed) throw new Error(`${failed} test(s) failed`);

@@ -1,0 +1,38 @@
+{
+  "name": "omp-loop-goal",
+  "version": "0.1.0",
+  "description": "Claude-style /goal stop gate and /loop scheduler for OMP, judged by a separate model",
+  "type": "module",
+  "license": "MIT",
+  "author": "Fabio Rapposelli",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/frapposelli/omp-loop-goal.git"
+  },
+  "keywords": ["omp", "oh-my-pi", "extension", "agent", "loop", "goal", "judge"],
+  "omp": {
+    "extensions": ["./index.ts"]
+  },
+  "scripts": {
+    "test": "BUN_BE_BUN=1 omp test/run.ts"
+  },
+  "files": [
+    "index.ts",
+    "commands.ts",
+    "config.ts",
+    "gateway.ts",
+    "goal.ts",
+    "judge.ts",
+    "loop.ts",
+    "loopgoal.ts",
+    "prompts.ts",
+    "state.ts",
+    "textutil.ts",
+    "ticker.ts",
+    "types.ts",
+    "ui.ts",
+    "test/",
+    "README.md",
+    "LICENSE"
+  ]
+}

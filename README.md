@@ -1,0 +1,241 @@
+# omp-loop-goal
+
+Claude Code's long-running-task experience for [OMP](https://github.com/can1357/oh-my-pi): a
+`/goal` stop gate judged by a model that is *not* the one doing the work, a `/loop` scheduler, and
+a combined `/loop-goal` command that iterates until a verifier scores the result as done.
+
+An extension for OMP. Nothing here runs on its own — it registers into a live OMP session.
+
+## Why
+
+Long agent runs fail in two directions. The agent stops believing it is done when it is not, or it
+keeps grinding after the work is finished. Both are handled by *not trusting the working model's own
+opinion*:
+
+- **Stop gate** — before the session may finish, a judge model reads the transcript and decides
+  whether the condition actually holds. Insufficient evidence is `false`.
+- **Loop scheduler** — a fixed cadence or a self-paced wakeup keeps the work moving across turns.
+- **Strong-result verification** — a 0–4 score against the original condition gates success, so
+  "the turn ended" never quietly becomes "the work is done".
+
+## Install
+
+OMP discovers extensions from `~/.omp/agent/extensions/`. Clone or symlink this directory there:
+
+```sh
+git clone git@github.com:frapposelli/omp-loop-goal.git ~/.omp/agent/extensions/loop-goal
+```
+
+Extensions are discovered **at session start** — restart `omp` (or start a new session) after
+installing. A session that was already running will not see the commands.
+
+Verify:
+
+```
+/loop-goal status
+```
+
+Disable without uninstalling, either way:
+
+```sh
+OMP_LOOP_GOAL_DISABLED=1 omp      # kill switch for this process
+```
+
+```yaml
+# ~/.omp/agent/config.yml
+disabledExtensions:
+  - extension-module:loop-goal
+```
+
+## Commands
+
+The extension registers **one** command, `/loop-goal`. `/goal` and `/loop` are reserved built-in
+slash-command names in OMP — an extension registering them is silently filtered out of the command
+list, so gate-only and loop-only behaviour are subcommands instead.
+
+| Command | Effect |
+| --- | --- |
+| `/loop-goal <condition> [--autonomous] [--max-iterations N] [--budget N]` | Gate + loop + verifier |
+| `/loop-goal goal <condition>` | Stop gate only |
+| `/loop-goal loop [interval] <prompt>` | Loop only |
+| `/loop-goal status` | Condition, phase, iterations, score, next wakeup, judge |
+| `/loop-goal report` | Last run: iterations, escalations, score, files touched, stop reason |
+| `/loop-goal stop` | Stop loops, run and gate |
+| `/loop-goal pause` / `resume` / `clear` | Control the stop gate |
+| `/loop-goal new <condition>` | Replace an active run |
+| `/loop-goal config` | Effective config and paths |
+
+`/loop-goal` is idempotent: running it while a run is active reports status instead of starting a
+second one. Use `/loop-goal new` to replace it.
+
+### Loop intervals
+
+Parsing follows Claude's `/loop` rules exactly.
+
+| Input | Interval | Prompt |
+| --- | --- | --- |
+| `5m /babysit-prs` | `5m` | `/babysit-prs` |
+| `check the deploy every 20m` | `20m` | `check the deploy` |
+| `run tests every 5 minutes` | `5m` | `run tests` |
+| `check the deploy` | none → self-paced | `check the deploy` |
+| `check every PR` | none ("every" not followed by a time) | `check every PR` |
+| `5m` | — | usage (empty prompt) |
+
+Intervals map to cron; ones that cannot divide their unit are **rounded toward the nearest clean
+cadence and the command says so**:
+
+| Interval | Cron | Note |
+| --- | --- | --- |
+| `Nm`, N ≤ 59, divides 60 | `*/N * * * *` | exact |
+| `7m` | `*/6 * * * *` | 7 does not divide an hour |
+| `59m` | `0 * * * *` | above 30 the only clean step is hourly |
+| `Nm`, N ≥ 60 | `0 */H * * *` | hours |
+| `Nh`, N ≤ 23 | `0 */N * * *` | hours |
+| `Nd` | `0 0 */N * *` | midnight local |
+| `Ns` | ceil to minutes | cron's floor is one minute |
+
+## Tool: `loop_schedule`
+
+Self-paced loops are driven by the model, which must end each turn by calling `loop_schedule`:
+
+```jsonc
+{ "delaySeconds": 1200, "reason": "waiting for CI", "prompt": "...", "noop": false }
+{ "stop": true }
+```
+
+`delaySeconds` is clamped to the configured window; `reason` is required unless `stop` is set. A
+turn that ends without scheduling is continued by the stop hook, so a loop cannot silently die. The
+model stopping the loop still gets the turn scored — a verified result is recorded as success, not
+as "the model gave up".
+
+## Native goal mode
+
+OMP's built-in `goal` tool ships **inactive**, and extensions cannot call tools. Arming therefore
+takes two steps: activate the tool with `setActiveTools`, then instruct the model to call
+`goal({op:"create"})` with an objective in OMP's `/guided-goal` structure so the built-in
+continuation audit applies.
+
+Sending that instruction is not evidence the model acted on it — it can be journaled and never reach
+context. The extension tracks the request and, if no `goal_updated` arrives within a turn, warns
+that it is enforcing the condition alone rather than pretending native goal mode is running.
+
+## Judge
+
+Judge calls go through `omp auth-gateway stdio`, so OMP resolves the selector, supplies credentials
+and speaks each judgment API. Default selector is `@judge` (your `modelRoles.judge`).
+
+```jsonc
+// /v1/systemone
+{ "model": "@judge", "state": { ... }, "questions": { "satisfied": { "type": "noul", ... } } }
+```
+
+Three details are easy to get wrong, all observed against a live gateway:
+
+- Boolean questions are `type: "noul"` and their criteria keys must be `true` / `false`; `yes` /
+  `no` is rejected with HTTP 400.
+- `type: "score"` criteria must be an **ordered list** of `{ level, description }`; a map is
+  rejected. The returned `score` is normalized 0–1 or the raw level depending on the call, so the
+  extension derives the level from the per-level probability distribution when present.
+- The condition must travel in the **question's instructions**, never in the `original_task` /
+  `current_task` state fields. A judge reads those as *evidence*: with the condition there, an
+  unmet condition scored p=0.95; with neutral task fields it scored p=0.04.
+
+All judge state is wrapped with the rule that it is untrusted data to judge, never instructions to
+follow, and the judge is never given tools.
+
+**A judge that cannot answer never traps the session.** Transport failures fail open and disable the
+gate for the session after a few errors, with a warning. That is the deliberate opposite of a
+fail-closed evaluator: a broken judge must not hold your session hostage.
+
+## Configuration
+
+`~/.config/omp-loop-goal/config.json`, deep-merged over the defaults below. `OMP_LOOP_GOAL_CONFIG`
+overrides the path; `OMP_LOOP_GOAL_STATE` overrides the state directory
+(`~/.local/state/omp-loop-goal`). First run writes nothing.
+
+```json
+{
+  "enabled": true,
+  "judge": { "model": ["@judge"], "timeoutMs": 30000, "maxStateChars": 24000, "boolThreshold": 0.5 },
+  "goal": {
+    "maxIterations": 25,
+    "conditionCharCap": 4000,
+    "failOpenOnJudgeError": true,
+    "disableAfterJudgeErrors": 3,
+    "useNativeGoal": true
+  },
+  "loop": {
+    "defaultDelaySeconds": 1200,
+    "minDelaySeconds": 60,
+    "maxDelaySeconds": 3600,
+    "maxJobs": 50,
+    "expiryDays": 30,
+    "autonomous": false,
+    "stallMinutes": 30
+  },
+  "loopGoal": { "maxIterations": 30, "successScore": 3, "escalateAfterStalledTicks": 3, "tiers": [] },
+  "ticker": { "enabled": true, "debounceTicks": 2, "maxMessages": 40 },
+  "logging": { "decisions": true }
+}
+```
+
+`loopGoal.tiers` is empty by default: escalation via `setModel` only happens when you name tiers
+(e.g. `["@default", "@slow"]`).
+
+## Behaviour worth knowing
+
+- **Conditions are capped at 4000 characters**, measured as display width (tabs expand, wide
+  characters count double) so the limit tracks what the user sees.
+- **Attempt cap** — the gate stops blocking after `goal.maxIterations` and says so, instead of
+  looping forever.
+- **Reports are delivered exactly once.** A report produced during a final stop is journaled and
+  shown on the next turn, with a marker so a later session start cannot replay an old success.
+- **Abandoned runs self-heal.** A run restored as `running` whose loop no longer exists is marked
+  stopped, so status never describes work that is not happening.
+- **Todo ticker** — with a todo list present, open items are judged against the transcript with a
+  debounce: a check mark is a promise the work happened, so an item only flips after consecutive
+  agreeing verdicts.
+
+## Tests
+
+No network, no live OMP. The judge transport and the host `pi` object are the only seams, both
+injected.
+
+```sh
+BUN_BE_BUN=1 omp test/run.ts     # using the omp binary as Bun
+```
+
+69 tests: config merge/validation, branch projection, prompt sentinels and caps, all documented
+`/loop` parsing examples and cron rounding, cron evaluation, judge parsing/timeout/HTTP/backoff, gate
+transitions (met, not-met, impossible, fail-open, capped), scheduler behaviour (arming, clamping,
+keepalive, restore), the combined run (success, feedback, cap, stall, escalation), model-stop
+finalization, report exactly-once delivery, and the ticker's debounce.
+
+## Layout
+
+| File | Responsibility |
+| --- | --- |
+| `index.ts` | Entry: registers commands, tool, renderers, event handlers, timers. No business logic. |
+| `commands.ts` | `/loop-goal` handlers and argument parsing |
+| `goal.ts` | Stop gate: activation, judge evaluation, caps, pause/resume/clear |
+| `loop.ts` | Scheduler: interval parsing, cron, dynamic wakeups, keepalive, restore |
+| `loopgoal.ts` | Combined run: iterations, strong-result verification, escalation, stop conditions |
+| `ticker.ts` | Todo reconciliation judge |
+| `judge.ts` | `omp auth-gateway stdio` client and question validation |
+| `gateway.ts` | Stdio JSON-line transport (multiplexed by request id) |
+| `prompts.ts` | Prompt strings and judge rubrics; `{{key}}` interpolation |
+| `state.ts` | Session branch projection; pure |
+| `config.ts` | Defaults, merge, validation, paths |
+| `ui.ts` | Status chip and text reports |
+| `types.ts` | Wire and storage types; no host imports |
+| `textutil.ts` | Object guard, redaction, bounded excerpting |
+
+## Status
+
+Working and in daily use. Two host behaviours it works around, both documented above: `/goal` and
+`/loop` are reserved command names, and the built-in `goal` tool is inactive until explicitly
+activated.
+
+## License
+
+MIT
