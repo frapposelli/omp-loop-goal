@@ -5,7 +5,7 @@ import type { LoopGoalConfig } from "./config.ts";
 import type { JudgeClient } from "./judge.ts";
 import { JudgeError } from "./judge.ts";
 import { GOAL_ARM_INSTRUCTION, GOAL_COMPLETE_INSTRUCTION, Q, buildObjective, fill, goalGateQuestion, goalImpossibleQuestion } from "./prompts.ts";
-import { TOOL_ROLE, contentText, judgeMessage, readTranscript, type BranchEntryLike, type MessageLike } from "./state.ts";
+import { TOOL_ROLE, contentText, judgeMessage, type MessageLike } from "./state.ts";
 import { fitText, newId, normalizeForHash, redact } from "./textutil.ts";
 import type { GoalRecord, JudgeState, RecentMessage } from "./types.ts";
 
@@ -15,8 +15,6 @@ export interface GoalHost {
 	sendVisible(text: string): void;
 	/** Visible message that also starts a turn: arming a gate must get work moving. */
 	sendVisibleTurn(text: string): void;
-	/** The session branch, for the post-score gate re-check. */
-	branch(): readonly BranchEntryLike[] | undefined;
 	/** Make the built-in `goal` tool active so the model can arm goal mode. */
 	armNativeGoalTool(): Promise<boolean>;
 	persist(record: GoalRecord): void;
@@ -117,6 +115,17 @@ export interface StopEvent {
 
 export type StopDecision = { decision: "block"; reason: string } | undefined;
 
+/** One answer to "may this session stop?". */
+export interface GateVerdict {
+	value: boolean;
+	/** The judge's probability that the condition holds. */
+	probability: number;
+	model?: string;
+	latencyMs: number;
+	/** Why a negative verdict is negative, when more than the gate question decided it. */
+	detail?: string;
+}
+
 /** The gate: evaluated on every main-session stop while a goal is active. */
 export class GoalController {
 	private record: GoalRecord | undefined;
@@ -201,65 +210,25 @@ export class GoalController {
 		return this.record;
 	}
 
-	/** Re-judge the condition over the latest transcript (used by the strong-result verifier). */
-	async recheck(): Promise<boolean | undefined> {
-		const goal = this.record;
-		if (!goal || goal.status !== "active") return goal?.status === "met" ? true : undefined;
-		const branch = this.host.branch();
-		if (!branch) return undefined;
-		const transcript = readTranscript(branch);
-		const state = buildGoalState({
-			condition: goal.condition,
-			messages: transcript.messages,
-			maxChars: this.cfg.judge.maxStateChars,
-			maxMessages: 24,
-			facts: "Re-check after the iteration's turn ended.",
-		});
-		let verdict: { value: boolean; probability: number; model?: string; latencyMs: number };
-		try {
-			verdict = await this.client.judgeBool(state, Q.gate, goalGateQuestion(goal.condition), {
-				model: this.cfg.judge.model,
-				timeoutMs: this.cfg.judge.timeoutMs,
-				threshold: this.cfg.judge.boolThreshold,
-			});
-		} catch (err) {
-			this.host.log({ kind: "judge-error", goalId: goal.id, judgeModel: this.cfg.judge.model.join(","), verdict: "error", reason: String((err as Error)?.message ?? err), latencyMs: 0, iteration: goal.iterations });
-			return undefined;
-		}
-		const reason = verdict.value ? `satisfied (p=${verdict.probability.toFixed(2)})` : `not satisfied (p=${verdict.probability.toFixed(2)})`;
-		this.host.log({
-			kind: "goal-gate",
-			goalId: goal.id,
-			judgeModel: verdict.model ?? null,
-			verdict: verdict.value ? "met" : "not-met",
-			reason,
-			latencyMs: verdict.latencyMs,
-			iteration: goal.iterations,
-		});
-		if (verdict.value) {
-			this.record = { ...goal, status: "met", judgeErrors: 0, lastReason: reason, updatedAt: this.now() };
-			this.host.persist(this.record);
-			this.host.updateStatus();
-			return true;
-		}
-		this.record = { ...goal, judgeErrors: 0, lastReason: reason, updatedAt: this.now() };
-		this.host.persist(this.record);
-		return false;
-	}
-
-	/** Internal transition used by the strong-result verifier. */
+	/** A loop-goal run verified its result: the gate opens with it, and native goal mode is told. */
 	markMet(reason: string): void {
 		if (!this.record) return;
+		const wasMet = this.record.status === "met";
 		// Keep the judge's own evidence when the gate already recorded it; a verifier summary must
 		// not overwrite why the gate actually opened.
-		const lastReason = this.record.status === "met" && this.record.lastReason ? this.record.lastReason : reason;
+		const lastReason = wasMet && this.record.lastReason ? this.record.lastReason : reason;
 		this.record = { ...this.record, status: "met", lastReason, updatedAt: this.now() };
 		this.host.persist(this.record);
 		this.host.updateStatus();
+		if (!wasMet && this.cfg.goal.useNativeGoal) this.host.sendHidden(GOAL_COMPLETE_INSTRUCTION);
 	}
 
-	/** Stop-gate evaluation. `undefined` allows the stop; a block starts another turn. */
-	async onStop(event: StopEvent): Promise<StopDecision> {
+	/**
+	 * Stop-gate evaluation. `undefined` allows the stop; a block starts another turn.
+	 * A loop-goal run that just verified this turn passes its `verdict`: the run and the gate then
+	 * act on one answer instead of asking the judge twice and possibly hearing two.
+	 */
+	async onStop(event: StopEvent, verdict?: GateVerdict): Promise<StopDecision> {
 		const armed = this.record;
 		if (!armed || armed.status !== "active") return undefined;
 		let goal = armed;
@@ -275,7 +244,9 @@ export class GoalController {
 			this.host.notify(`loop-goal: attempt cap reached (${goal.iterations}/${goal.maxIterations}); the stop gate is now open.`, "warning");
 			return undefined;
 		}
-		if (this.gateDisabled) return undefined;
+		// A verdict in hand means a judge answered, whatever the gate's own calls did before.
+		if (verdict) this.gateDisabled = false;
+		else if (this.gateDisabled) return undefined;
 
 		const state = buildGoalState({
 			condition: goal.condition,
@@ -287,13 +258,14 @@ export class GoalController {
 		});
 		const opts = { model: this.cfg.judge.model, timeoutMs: this.cfg.judge.timeoutMs, threshold: this.cfg.judge.boolThreshold };
 
-		let verdict: { value: boolean; probability: number; model?: string; latencyMs: number };
-		try {
-			verdict = await this.client.judgeBool(state, Q.gate, goalGateQuestion(goal.condition), opts, event.signal);
-		} catch (err) {
-			// The user interrupting the stop is not the judge failing.
-			if (event.signal?.aborted) return undefined;
-			return this.onJudgeError(goal, err);
+		if (!verdict) {
+			try {
+				verdict = await this.client.judgeBool(state, Q.gate, goalGateQuestion(goal.condition), opts, event.signal);
+			} catch (err) {
+				// The user interrupting the stop is not the judge failing.
+				if (event.signal?.aborted) return undefined;
+				return this.onJudgeError(goal, err);
+			}
 		}
 		// The judge answered: earlier failures were not consecutive.
 		goal = { ...goal, judgeErrors: 0 };
@@ -317,7 +289,7 @@ export class GoalController {
 		}
 
 		// Not satisfied. Only consider "impossible" once real work has been attempted.
-		let reason = `The condition is not satisfied yet (p=${verdict.probability.toFixed(2)}). Keep working toward it with direct evidence: ${goal.condition}`;
+		const reason = `${verdict.detail ?? `The condition is not satisfied yet (p=${verdict.probability.toFixed(2)})`}. Keep working toward it with direct evidence: ${goal.condition}`;
 		if (goal.iterations >= 2) {
 			try {
 				const impossible = await this.client.judgeBool(state, Q.impossible, goalImpossibleQuestion(goal.condition), opts, event.signal);
@@ -355,6 +327,17 @@ export class GoalController {
 			iteration: this.record.iterations,
 		});
 		return { decision: "block", reason };
+	}
+
+	/**
+	 * A loop-goal run could not get this turn's verdict. That is the gate's judge failing too: it is
+	 * accounted for here rather than by asking again, since a gate answering alone could call the
+	 * goal met while the run it belongs to stays unverified.
+	 */
+	onVerifierError(err: unknown): StopDecision {
+		const goal = this.record;
+		if (!goal || goal.status !== "active") return undefined;
+		return this.onJudgeError(goal, err);
 	}
 
 	/**

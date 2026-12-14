@@ -116,7 +116,6 @@ export function registerLoopGoal(pi: ExtensionAPI, transport: GatewayTransport =
 		sendHidden: (text) => sendHidden(text),
 		sendVisible: (text) => sendVisible(text),
 		sendVisibleTurn: (text) => sendVisibleTurn(text),
-		branch: () => branchNow(),
 		armNativeGoalTool: async () => {
 			try {
 				const active = pi.getActiveTools();
@@ -364,10 +363,10 @@ export function registerLoopGoal(pi: ExtensionAPI, transport: GatewayTransport =
 			if (event.signal.aborted) return undefined;
 			stopping = true;
 			const stopEvent = event as unknown as StopEvent;
-			// A loop-goal iteration is scored before the gate decides: a low score must not let
-			// the session finish just because the condition happens to read as satisfied.
-			await run.afterTick();
-			const gated = await goal.onStop(stopEvent);
+			// A loop-goal iteration is verified first and the gate acts on that same verdict: a low
+			// score must not let the session finish just because the condition reads as satisfied.
+			const tick = await run.afterTick(event.signal);
+			const gated = tick && "error" in tick ? goal.onVerifierError(tick.error) : await goal.onStop(stopEvent, tick?.verdict);
 			if (gated) return gated;
 			const ended = stopEvent.last_assistant_message?.stopReason;
 			return loops.keepalive(ended === "error" || ended === "aborted");

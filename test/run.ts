@@ -97,6 +97,8 @@ function answers(map: Record<string, JudgeAnswer>, model = "fake-judge") {
 
 const boolAnswer = (p: number): JudgeAnswer => ({ type: "noul", noul: p, confidence: Math.max(p, 1 - p) });
 const scoreAnswer = (p: number): JudgeAnswer => ({ type: "score", score: p, confidence: 0.9 });
+/** A run's one verification request: the score (0..1 of the 0–4 ladder) and the gate's probability. */
+const verified = (score: number, gate = 0.05) => answers({ [Q.score]: scoreAnswer(score), [Q.gate]: boolAnswer(gate) });
 
 function fakeGoalHost() {
 	const log: { hidden: string[]; visible: string[]; notified: string[] } = { hidden: [], visible: [], notified: [] };
@@ -106,7 +108,6 @@ function fakeGoalHost() {
 		sendHidden: (t) => log.hidden.push(t),
 		sendVisible: (t) => log.visible.push(t),
 		sendVisibleTurn: (t) => log.visible.push(t),
-		branch: () => [],
 		armNativeGoalTool: async () => true,
 		persist: (r) => persisted.push(r as unknown as Record<string, unknown>),
 		log: (r) => decisions.push(r),
@@ -575,7 +576,7 @@ test("judge responses are validated; malformed answers are rejected", () => {
 	assert.equal(mixed.answers[Q.score], undefined);
 	assert.equal((mixed.answers[Q.gate] as { noul: number }).noul, 0.6);
 });
-test("judgeBool applies the threshold and judgeScore maps onto the level ladder", async () => {
+test("judgeBool applies the threshold", async () => {
 	const gw = fakeGateway();
 	const client = new JudgeClient(gw);
 	const opts = { model: ["@judge"], timeoutMs: 1000, threshold: 0.5 };
@@ -585,16 +586,6 @@ test("judgeBool applies the threshold and judgeScore maps onto the level ladder"
 	await flush();
 	gw.respond(answers({ [Q.gate]: boolAnswer(0.4) }));
 	assert.equal((await boolPending).value, false);
-
-	const scorePending = client.judgeScore(state, Q.score, strongResultQuestion("cond"), opts);
-	await flush();
-	gw.respond(answers({ [Q.score]: scoreAnswer(1) }));
-	assert.equal((await scorePending).score, 4, "a normalized 1.0 is the top of the ladder");
-
-	const midPending = client.judgeScore(state, Q.score, strongResultQuestion("cond"), opts);
-	await flush();
-	gw.respond(answers({ [Q.score]: scoreAnswer(0.6) }));
-	assert.equal((await midPending).score, 2);
 });
 test("judge timeouts and HTTP errors surface as typed errors", async () => {
 	const gw = fakeGateway();
@@ -820,10 +811,10 @@ function loopGoalHarness(over: unknown = {}) {
 }
 
 /** One `session_stop` scoring pass answered with a normalized score (0..1 of the 0–4 ladder). */
-async function scoreTick(h: { run: LoopGoalRun; gw: FakeGateway }, score: number): Promise<void> {
+async function scoreTick(h: { run: LoopGoalRun; gw: FakeGateway }, score: number): Promise<unknown> {
 	const pending = h.run.afterTick();
 	await flush();
-	h.gw.respond(answers({ [Q.score]: scoreAnswer(score) }));
+	h.gw.respond(verified(score));
 	await pending;
 }
 
@@ -836,22 +827,66 @@ test("a combined run starts the gate, fires the first tick, and reports success 
 	assert.match(h.fired[0], /Work autonomously toward this stop condition/);
 	assert.equal(h.record?.iteration, 1);
 
-	// Gate says satisfied, verifier scores 4/4: the run finishes and reports.
-	h.gateMark = true;
-	const gatePending = h.goal.onStop({ messages: [] });
-	await flush();
-	h.gw.respond(answers({ [Q.gate]: boolAnswer(0.95) }));
-	await gatePending;
-
+	// One request carries both questions; gate satisfied and 4/4: the run finishes and reports.
 	const verifyPending = h.run.afterTick();
 	await flush();
-	h.gw.respond(answers({ [Q.score]: scoreAnswer(1) }));
-	await verifyPending;
+	h.gw.respond(verified(1, 0.95));
+	const outcome = await verifyPending;
+	const verdict = outcome && "verdict" in outcome ? outcome.verdict : undefined;
 
+	assert.equal(h.gw.requests.length, 1);
+	// The fake gateway records the request the client built.
+	const asked = h.gw.requests[0].body as { questions: Questions };
+	assert.deepEqual(Object.keys(asked.questions).sort(), [Q.gate, Q.score].sort());
+	assert.equal(verdict?.value, true);
 	assert.equal(h.record?.phase, "succeeded");
 	assert.equal(h.record?.lastScore, 4);
+	assert.equal(h.goal.goal?.status, "met");
 	assert.ok(h.visible.some((t) => t.includes("Loop goal reached")));
+	assert.ok(h.log.hidden.some((t) => t.includes('goal({op:"complete"})')), "native goal mode is told the goal is complete");
 	assert.equal(h.loops.active.length, 0);
+	assert.equal(await h.goal.onStop({ messages: [] }, verdict), undefined);
+	assert.equal(h.gw.requests.length, 1, "the gate does not ask the judge again");
+});
+test("the run and the gate act on one verdict: neither half alone is met", async () => {
+	// [score, gate probability]: the gate question passes but the score is short, and the reverse.
+	for (const [score, gate] of [[0.5, 0.93], [1, 0.1]] as const) {
+		const h = loopGoalHarness();
+		await h.run.start({ condition: "tests pass", autonomous: false, maxIterations: 10 });
+		const verifyPending = h.run.afterTick();
+		await flush();
+		h.gw.respond(verified(score, gate));
+		const outcome = await verifyPending;
+		const verdict = outcome && "verdict" in outcome ? outcome.verdict : undefined;
+		assert.equal(verdict?.value, false);
+
+		const decision = await h.goal.onStop({ messages: [] }, verdict);
+		assert.equal(h.gw.requests.length, 1, "one judge request decides the stop");
+		assert.equal(decision?.decision, "block", "the session does not stop while the run is unverified");
+		assert.match(decision?.reason ?? "", /Not verified yet: verifier scored \d\/4 \(needs 3\), stop gate (not )?satisfied \(p=0\.\d+\)/);
+		assert.equal(h.goal.goal?.status, "active");
+		assert.equal(h.record?.phase, "running");
+		assert.equal(h.log.visible.some((t) => t.startsWith("Goal met")), false, "nothing announces a goal the run has not verified");
+		assert.match(h.record?.lastReason ?? "", /^not verified yet: /);
+	}
+});
+test("a failed verification is the gate's judge failing: no second question, the stop goes through with a warning", async () => {
+	const gw = fakeGateway();
+	const s = fakeSession("wire-verify-failed", [], gw);
+	await s.start();
+	await s.cmd("fix the build");
+	const stopping = s.stop();
+	await flush();
+	// Half an answer is no verdict: the gate question went unanswered.
+	gw.respond(answers({ [Q.score]: scoreAnswer(1) }));
+	assert.equal(await stopping, undefined);
+	assert.equal(gw.requests.length, 1, "a gate answering alone could call the goal met for an unverified run");
+	assert.equal(s.goal()?.status, "active");
+	assert.equal(s.goal()?.judgeErrors, 1);
+	assert.equal(s.run()?.phase, "running");
+	assert.match(s.run()?.lastReason ?? "", /verifier unavailable/);
+	assert.equal(s.timers.size, 1, "the run's next wakeup is armed");
+	await s.shutdown();
 });
 test("a score below the threshold schedules another iteration instead of stopping", async () => {
 	const h = loopGoalHarness();
@@ -859,35 +894,12 @@ test("a score below the threshold schedules another iteration instead of stoppin
 
 	const verifyPending = h.run.afterTick();
 	await flush();
-	h.gw.respond(answers({ [Q.score]: scoreAnswer(0.5) }));
+	h.gw.respond(verified(0.5));
 	await verifyPending;
 
 	assert.equal(h.record?.phase, "running");
 	assert.equal(h.record?.lastScore, 2);
 	assert.ok(h.loops.dynamicLoop()?.nextFireAt && h.loops.dynamicLoop()!.nextFireAt > 0, "the next tick is armed");
-});
-test("the post-score recheck logs its decision and keeps a negative reason", async () => {
-	const gw = fakeGateway();
-	const { host, decisions } = fakeGoalHost();
-	const branches: BranchEntryLike[] = [msg("assistant", "still working")];
-	const goal = new GoalController({ ...host, branch: () => branches }, new JudgeClient(gw), cfgWith({}));
-	await goal.activate("cond");
-
-	const pending = goal.recheck();
-	await flush();
-	gw.respond(answers({ [Q.gate]: boolAnswer(0.02) }));
-	assert.equal(await pending, false);
-	assert.equal(goal.goal?.status, "active");
-	assert.match(goal.goal?.lastReason ?? "", /not satisfied/);
-	const logged = decisions as Array<{ kind: string; verdict: string }>;
-	assert.deepEqual(logged.map((d) => [d.kind, d.verdict]), [["goal-gate", "not-met"]]);
-
-	const met = goal.recheck();
-	await flush();
-	gw.respond(answers({ [Q.gate]: boolAnswer(0.97) }));
-	assert.equal(await met, true);
-	assert.equal(goal.goal?.status, "met");
-	assert.equal((decisions as Array<{ verdict: string }>).at(-1)?.verdict, "met");
 });
 test("a restored run whose loop vanished is marked stopped, not left running", async () => {
 	const h = loopGoalHarness();
@@ -1029,12 +1041,9 @@ test("the verifier reason states the score, and markMet keeps the gate's own evi
 	await h.run.start({ condition: "tests pass", autonomous: false, maxIterations: 5 });
 	const pending = h.run.afterTick();
 	await flush();
-	h.gw.respond(answers({ [Q.score]: scoreAnswer(0.8) }));
-	await flush();
-	// A score at the threshold makes the run re-check the gate; answer that round-trip too.
-	h.gw.respond(answers({ [Q.gate]: boolAnswer(0.97) }));
+	h.gw.respond(verified(0.8, 0.97));
 	await pending;
-	assert.match(h.record?.lastReason ?? "", /verifier scored 3\/4 \(needs 3\)/, "the reason must say what the score means");
+	assert.match(h.record?.lastReason ?? "", /^verified complete: verifier scored 3\/4 \(needs 3\)/, "the reason must say what the score means");
 
 	// The gate holds with the judge's own evidence; a verifier summary must not erase it.
 	const evidence = h.goal.goal?.lastReason ?? "";
@@ -1051,7 +1060,7 @@ test("a model-stopped run is still scored and finalized", async () => {
 	h.loops.schedule({ stop: true });
 	const pending = h.run.modelStopped();
 	await flush();
-	h.gw.respond(answers({ [Q.score]: scoreAnswer(0.2) }));
+	h.gw.respond(verified(0.2));
 	await pending;
 
 	assert.equal(h.record?.phase, "stopped", "an unverified stop is not a success");
@@ -1064,9 +1073,7 @@ test("a model-stopped run that verifies as complete reports success", async () =
 	h.loops.schedule({ stop: true });
 	const pending = h.run.modelStopped();
 	await flush();
-	h.gw.respond(answers({ [Q.score]: scoreAnswer(1) }));
-	await flush();
-	h.gw.respond(answers({ [Q.gate]: boolAnswer(0.97) }));
+	h.gw.respond(verified(1, 0.97));
 	await pending;
 	assert.equal(h.record?.phase, "succeeded");
 	assert.equal(h.record?.lastScore, 4);
@@ -1077,16 +1084,14 @@ test("a model-stopped run that did not verify gets exactly one more pass at the 
 	h.loops.schedule({ stop: true });
 	const stopping = h.run.modelStopped();
 	await flush();
-	h.gw.respond(answers({ [Q.score]: scoreAnswer(0.25) }));
+	h.gw.respond(verified(0.25));
 	await stopping;
 	assert.equal(h.record?.phase, "stopped");
 
 	// The turn went on to show its evidence: the end-of-turn pass verifies it.
 	const pending = h.run.afterTick();
 	await flush();
-	h.gw.respond(answers({ [Q.score]: scoreAnswer(1) }));
-	await flush();
-	h.gw.respond(answers({ [Q.gate]: boolAnswer(0.97) }));
+	h.gw.respond(verified(1, 0.97));
 	await pending;
 	assert.equal(h.record?.phase, "succeeded");
 });
@@ -1096,7 +1101,7 @@ test("an unverified model stop is scored once at the end of its turn, then left 
 	h.loops.schedule({ stop: true });
 	const stopping = h.run.modelStopped();
 	await flush();
-	h.gw.respond(answers({ [Q.score]: scoreAnswer(0.25) }));
+	h.gw.respond(verified(0.25));
 	await stopping;
 
 	await scoreTick(h, 0.25);
@@ -1121,7 +1126,7 @@ test("the iteration cap stops the run with a reason", async () => {
 	await h.run.start({ condition: "never", autonomous: false, maxIterations: 1 });
 	const pending = h.run.afterTick();
 	await flush();
-	h.gw.respond(answers({ [Q.score]: scoreAnswer(0) }));
+	h.gw.respond(verified(0));
 	await pending;
 	assert.equal(h.record?.phase, "exhausted");
 	assert.match(h.record?.stopReason ?? "", /iteration cap/);
@@ -1134,7 +1139,7 @@ test("repeated stalls escalate through the configured tiers before giving up", a
 	for (let i = 0; i < 2; i++) {
 		const pending = h.run.afterTick();
 		await flush();
-		h.gw.respond(answers({ [Q.score]: scoreAnswer(0.5) }));
+		h.gw.respond(verified(0.5));
 		await pending;
 	}
 	assert.deepEqual(h.escalations, ["@slow"]);
@@ -1146,7 +1151,7 @@ test("escalation without configured tiers stops the stalled run", async () => {
 	for (let i = 0; i < 2; i++) {
 		const pending = h.run.afterTick();
 		await flush();
-		h.gw.respond(answers({ [Q.score]: scoreAnswer(0.5) }));
+		h.gw.respond(verified(0.5));
 		await pending;
 	}
 	assert.equal(h.record?.phase, "stalled");
@@ -1538,27 +1543,42 @@ test("a final report reaches the transcript exactly once, whichever path ends th
 
 	// Ended inside `session_stop`: held until the stop settles, then shown once.
 	const gw = fakeGateway();
-	const verified = fakeSession("wire-report-verified", [], gw);
-	await verified.start();
-	await verified.cmd("fix the build");
-	const stopping = verified.stop();
+	const finished = fakeSession("wire-report-verified", [], gw);
+	await finished.start();
+	await finished.cmd("fix the build");
+	const stopping = finished.stop();
 	await flush();
-	gw.respond(answers({ [Q.score]: scoreAnswer(1) }));
-	await flush();
-	gw.respond(answers({ [Q.gate]: boolAnswer(0.97) }));
+	gw.respond(verified(1, 0.97));
 	assert.equal(await stopping, undefined, "a verified run lets the session stop");
-	assert.equal(verified.run()?.phase, "succeeded");
-	assert.equal(reports(verified), 0, "nothing visible is sent from inside the stop hook");
-	await verified.agentEnd();
-	await verified.agentEnd();
-	assert.equal(reports(verified), 1);
-	await verified.shutdown();
+	assert.equal(finished.run()?.phase, "succeeded");
+	assert.equal(reports(finished), 0, "nothing visible is sent from inside the stop hook");
+	await finished.agentEnd();
+	await finished.agentEnd();
+	assert.equal(reports(finished), 1);
+	await finished.shutdown();
 
-	const later = fakeSession("wire-report-verified", verified.journal);
+	const later = fakeSession("wire-report-verified", finished.journal);
 	await later.start();
 	await later.agentEnd();
 	assert.equal(reports(later), 0, "a delivered report is not replayed by a later session");
 	await later.shutdown();
+});
+test("a stop where the gate question passes but the score falls short is blocked, with nothing announced", async () => {
+	const gw = fakeGateway();
+	const s = fakeSession("wire-one-verdict", [], gw);
+	await s.start();
+	await s.cmd("fix the build");
+	const stopping = s.stop();
+	await flush();
+	gw.respond(verified(0.5, 0.93));
+	const decision = (await stopping) as { decision?: string; reason?: string } | undefined;
+	assert.equal(decision?.decision, "block");
+	assert.match(decision?.reason ?? "", /verifier scored 2\/4 \(needs 3\), stop gate satisfied \(p=0\.93\)/);
+	assert.equal(gw.requests.length, 1, "the stop cost one judge request, not one per verdict");
+	assert.equal(s.goal()?.status, "active");
+	assert.equal(s.run()?.phase, "running");
+	assert.equal(s.sent.some((m) => m.content.startsWith("Goal met")), false);
+	await s.shutdown();
 });
 test("a native goal the worker drops does not release the gate; one the user drops does", async () => {
 	const s = fakeSession("wire-native-drop");

@@ -246,6 +246,12 @@ overrides the path; `OMP_LOOP_GOAL_STATE` overrides the state directory
 - **Abandoned runs self-heal.** A run restored as `running` whose loop no longer exists is marked
   stopped, so status never describes work that is not happening. A resumed session whose loop is
   still persisted keeps running.
+- **One verdict per turn.** A `/loop-goal` run asks the judge its two questions — the 0–4 score and
+  the stop gate's yes/no — in a single request over the same state, and is verified only when both
+  hold. The stop gate acts on that verdict instead of asking again, so a stop is either allowed
+  with the run reported as reached, or blocked with the reason; "Goal met" cannot appear while the
+  run keeps going. If that request fails, it is handled as the gate's judge failing (the stop is
+  let through with a warning) rather than by a second, separate question.
 - **A stall is idleness, not a flat score.** A run stalls after `escalateAfterStalledTicks`
   consecutive turns that neither raise the score nor run a tool. Turns that keep working at the
   same score continue until the iteration cap. A stalled or exhausted run pauses the stop gate;
@@ -270,7 +276,7 @@ injected.
 BUN_BE_BUN=1 omp test/run.ts     # using the omp binary as Bun
 ```
 
-104 tests: config merge/validation, branch projection, prompt sentinels and caps, all documented
+106 tests: config merge/validation, branch projection, prompt sentinels and caps, all documented
 `/loop` parsing examples and cron rounding, cron evaluation, judge parsing/timeout/HTTP/backoff, gate
 transitions (met, not-met, impossible, fail-open, capped), scheduler behaviour (arming, clamping,
 keepalive, restore), the combined run (success, feedback, cap, stall, escalation, wakeups), model-stop

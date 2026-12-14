@@ -2,10 +2,10 @@
 // stop conditions checked after each tick. Pure orchestration over injected parts.
 
 import type { LoopGoalConfig } from "./config.ts";
-import type { GoalController } from "./goal.ts";
-import { JudgeError, type JudgeClient } from "./judge.ts";
+import type { GateVerdict, GoalController } from "./goal.ts";
+import { JudgeError, levelFromScore, type JudgeClient } from "./judge.ts";
 import type { LoopScheduler } from "./loop.ts";
-import { LOOP_GOAL_SENTINEL, Q, strongResultQuestion } from "./prompts.ts";
+import { LOOP_GOAL_SENTINEL, Q, goalGateQuestion, strongResultQuestion } from "./prompts.ts";
 import { TOOL_ROLE, judgeMessage, type MessageLike } from "./state.ts";
 import { excerpt, redact } from "./textutil.ts";
 import type { JudgeState, LoopGoalRecord } from "./types.ts";
@@ -31,6 +31,19 @@ export interface LoopGoalHost {
 	tokensSpent(): number;
 	/** Judge state for the current turn; `activity` counts the transcript's tool traffic. */
 	stateFor(record: LoopGoalRecord): { messages: ReadonlyArray<MessageLike>; facts: string; activity: number };
+}
+
+/** What a turn's verification gave the stop gate: the verdict to act on, or the reason there is none. */
+export type TickOutcome = { verdict: GateVerdict } | { error: unknown };
+
+/** What one verification of a turn found. */
+interface Verification {
+	/** The verifier's level on the 0–4 ladder. */
+	score: number;
+	activity: number;
+	/** The verdict in words: what it was and what it rests on. */
+	reason: string;
+	verdict: GateVerdict;
 }
 
 export class LoopGoalRun {
@@ -152,55 +165,74 @@ export class LoopGoalRun {
 	}
 
 	/**
+	 * The run's one verification: the score and the gate question in a single judge request, over
+	 * a single state. Asked separately they could disagree about the same turn ("Goal met" while
+	 * the run kept going); together they yield one verdict, met only when both hold.
+	 */
+	private async verify(record: LoopGoalRecord, note: string, signal?: AbortSignal): Promise<Verification> {
+		const { state, activity } = this.judgeState(record, note);
+		const scoring = strongResultQuestion(record.condition);
+		const res = await this.client.judgeBatch(
+			state,
+			{ [Q.score]: scoring, [Q.gate]: goalGateQuestion(record.condition) },
+			{ model: this.cfg.judge.model, timeoutMs: this.cfg.judge.timeoutMs },
+			signal,
+		);
+		const scored = res.answers[Q.score];
+		const gate = res.answers[Q.gate];
+		if (scored?.type !== "score" || gate?.type !== "noul") throw new JudgeError("invalid", "judge did not answer both the score and the gate question");
+		const score = levelFromScore(scored.score, scored.probabilities, scoring.criteria.length - 1);
+		const satisfied = gate.noul >= this.cfg.judge.boolThreshold;
+		const met = satisfied && score >= record.successScore;
+		// Say what the verdict rests on: the next tick's feedback block and the gate's block reason read this text.
+		const basis = `verifier scored ${score}/4 (needs ${record.successScore}), stop gate ${satisfied ? "satisfied" : "not satisfied"} (p=${gate.noul.toFixed(2)})`;
+		const reason = `${met ? "verified complete" : "not verified yet"}: ${basis}`;
+		return {
+			score,
+			activity,
+			reason,
+			verdict: { value: met, probability: gate.noul, model: res.model, latencyMs: res.latencyMs, ...(met ? {} : { detail: `Not verified yet: ${basis}` }) },
+		};
+	}
+
+	/**
 	 * Verify the turn's result and decide what happens next. Called from `session_stop`, because
 	 * omp emits `agent_end` only after the stop hook resolves: scheduling here would arm a wakeup
-	 * for a run whose outcome is still unknown.
+	 * for a run whose outcome is still unknown. Returns what the stop gate must act on, or
+	 * `undefined` when there was nothing to verify (no run in progress, or the stop was interrupted).
 	 */
-	async afterTick(): Promise<void> {
+	async afterTick(signal?: AbortSignal): Promise<TickOutcome | undefined> {
 		const record = this.record;
 		const verifyStopped = this.verifyStopped;
 		this.verifyStopped = false;
-		if (!record) return;
+		if (!record) return undefined;
 		// A stopped run is scored once more only when the model ended it mid-turn; one the user
 		// stopped, or that was abandoned, must not keep costing a judge call per turn.
 		const running = record.phase === "running";
-		if (!running && !(record.phase === "stopped" && verifyStopped)) return;
-		const { state, activity } = this.judgeState(record, `Iteration ${record.iteration} of ${record.maxIterations}. Success threshold: score ${record.successScore}/4.`);
+		if (!running && !(record.phase === "stopped" && verifyStopped)) return undefined;
 
-		let score = record.lastScore ?? 0;
-		let reason = record.lastReason;
+		let checked: Verification;
 		try {
-			const scored = await this.client.judgeScore(state, Q.score, strongResultQuestion(record.condition), {
-				model: this.cfg.judge.model,
-				timeoutMs: this.cfg.judge.timeoutMs,
-				threshold: this.cfg.judge.boolThreshold,
-			});
-			score = scored.score;
-			// Say what the score means, not which model produced it: the model is already recorded
-			// in the decision log, and the next tick's feedback block reads this text.
-			reason = `verified complete: verifier scored ${scored.score}/4 (needs ${record.successScore})${scored.model ? ` via ${scored.model}` : ""}`;
+			checked = await this.verify(record, `Iteration ${record.iteration} of ${record.maxIterations}. Success threshold: score ${record.successScore}/4.`, signal);
 		} catch (err) {
-			// A broken judge must not wedge the run: keep the previous score and pause on repeats.
+			// The user interrupting the stop is not the verifier failing.
+			if (signal?.aborted) return undefined;
+			// A broken judge must not wedge the run: keep the previous score and stop on repeats.
 			const message = err instanceof JudgeError ? `${err.code}: ${err.message}` : String((err as Error)?.message ?? err);
 			record.lastReason = `verifier unavailable (${message})`;
 			record.updatedAt = this.now();
 			this.host.persist(record);
-			if (!running) return;
+			if (!running) return { error: err };
 			const gate = this.gate.goal;
 			if (gate && gate.judgeErrors >= this.cfg.goal.disableAfterJudgeErrors) {
 				this.finish("stopped", `the judge is unavailable (${message})`);
-				return;
+				return { error: err };
 			}
 			this.scheduleNext(`verifier unavailable: ${message}`);
-			return;
+			return { error: err };
 		}
+		const { score, activity, reason, verdict } = checked;
 
-		// Re-evaluate the gate now that the turn's evidence is complete: `session_stop` may have
-		// judged an earlier state of the transcript.
-		let gateMet = this.gate.goal?.status === "met";
-		if (score >= record.successScore && !gateMet) {
-			gateMet = (await this.gate.recheck()) ?? false;
-		}
 		// A 0–4 score sits still through most of a long task, so a flat score is not a stall on its
 		// own: the turn must also have run no tool. Work without convergence ends at the iteration cap.
 		const progressed = record.lastScore === null || score > record.lastScore || activity !== record.lastActivity;
@@ -212,20 +244,20 @@ export class LoopGoalRun {
 		record.updatedAt = this.now();
 		this.host.persist(record);
 
-		if (score >= record.successScore && gateMet) {
+		if (verdict.value) {
 			this.finish("succeeded", reason);
-			return;
+			return { verdict };
 		}
-		if (!running) return;
+		if (!running) return { verdict };
 		if (record.iteration >= record.maxIterations) {
 			this.finish("exhausted", `iteration cap reached (${record.maxIterations})`);
-			return;
+			return { verdict };
 		}
 		if (record.stalledTicks >= this.cfg.loopGoal.escalateAfterStalledTicks) {
 			const escalated = await this.escalate();
 			if (!escalated) {
 				this.finish("stalled", `no progress for ${record.stalledTicks} consecutive tick(s)`);
-				return;
+				return { verdict };
 			}
 			record.stalledTicks = 0;
 			this.host.persist(record);
@@ -234,10 +266,11 @@ export class LoopGoalRun {
 			const spent = Math.max(0, this.host.tokensSpent() - (record.tokenBase ?? 0));
 			if (spent >= record.tokenBudget) {
 				this.finish("exhausted", `token budget reached (${spent} of ${record.tokenBudget} tokens)`);
-				return;
+				return { verdict };
 			}
 		}
 		this.scheduleNext(reason);
+		return { verdict };
 	}
 
 	/**
@@ -248,30 +281,24 @@ export class LoopGoalRun {
 	async modelStopped(): Promise<void> {
 		const record = this.record;
 		if (!record || record.phase !== "running") return;
-		const { state } = this.judgeState(record, `The model ended the loop itself at iteration ${record.iteration}.`);
 		let score = record.lastScore ?? null;
+		let verified: string | undefined;
 		try {
-			const scored = await this.client.judgeScore(state, Q.score, strongResultQuestion(record.condition), {
-				model: this.cfg.judge.model,
-				timeoutMs: this.cfg.judge.timeoutMs,
-				threshold: this.cfg.judge.boolThreshold,
-			});
-			score = scored.score;
+			const checked = await this.verify(record, `The model ended the loop itself at iteration ${record.iteration}.`);
+			score = checked.score;
+			if (checked.verdict.value) verified = checked.reason;
 		} catch {
-			// No verifier: still finalize, but never claim success without a score.
+			// No verifier: still finalize, but never claim success without a verdict.
 		}
 		record.lastScore = score;
-		const verified = score !== null && score >= record.successScore;
-		const gateMet = verified ? await this.gate.recheck() : false;
-		const succeeded = verified && gateMet === true;
+		const succeeded = verified !== undefined;
 		// The reason must describe the run's outcome, not just who ended it: a verified result is a
 		// success, and reporting it as "the model stopped" would understate it.
 		const reason =
-			score === null
+			verified ??
+			(score === null
 				? "the model ended the loop and no verifier score was available"
-				: succeeded
-					? `verified complete: verifier scored ${score}/4 (needs ${record.successScore})`
-					: `the model ended the loop with verifier score ${score}/4 (needs ${record.successScore})`;
+				: `the model ended the loop with verifier score ${score}/4 (needs ${record.successScore})`);
 		record.lastReason = reason;
 		this.finish(succeeded ? "succeeded" : "stopped", reason);
 		// The turn is still running: whatever it shows after this call is scored once at its end.

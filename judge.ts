@@ -113,27 +113,6 @@ export class JudgeClient {
 		};
 	}
 
-	/** Score answer normalized to the question's own 0..N level ladder. */
-	async judgeScore(
-		state: JudgeState,
-		name: string,
-		question: Question,
-		opts: JudgeOptions,
-		signal?: AbortSignal,
-	): Promise<{ score: number; confidence: number; model?: string; latencyMs: number }> {
-		const res = await this.ask(state, { [name]: question }, opts, signal);
-		const answer = res.answers[name];
-		if (!answer || answer.type !== "score") throw new JudgeError("invalid", `judge returned no score answer for "${name}"`);
-		const levels = question.type === "score" ? question.criteria.length : 5;
-		const maxLevel = Math.max(0, levels - 1);
-		return {
-			score: levelFromScore(answer.score, answer.probabilities, maxLevel),
-			confidence: answer.confidence,
-			model: res.model,
-			latencyMs: res.latencyMs,
-		};
-	}
-
 	/** Several independent questions about one state, in one request. */
 	async judgeBatch(
 		state: JudgeState,
