@@ -104,6 +104,8 @@ export interface LoopRecord {
 	delaySeconds: number;
 	/** Reason the model gave for its chosen delay. */
 	delayReason: string;
+	/** True while the armed wakeup is one the model chose, not a default the extension armed. */
+	pacedByModel?: boolean;
 	/** `Loop stopped` bookkeeping. */
 	stoppedAt?: number;
 	stopReason?: string;

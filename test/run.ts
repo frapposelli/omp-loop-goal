@@ -103,6 +103,8 @@ const verified = (score: number, gate = 0.05) => answers({ [Q.score]: scoreAnswe
 function fakeGoalHost() {
 	/** `native` records what the controller asked of omp's own goal mode, in order. */
 	const log: { native: string[]; visible: string[]; notified: string[] } = { native: [], visible: [], notified: [] };
+	/** Whether the fake host reports omp's own goal mode as running. */
+	const nativeActive = { on: false };
 	const persisted: Array<Record<string, unknown>> = [];
 	const decisions: unknown[] = [];
 	const host: GoalHost = {
@@ -113,12 +115,13 @@ function fakeGoalHost() {
 			return true;
 		},
 		endNativeGoal: (action) => void log.native.push(action),
+		nativeGoalActive: () => nativeActive.on,
 		persist: (r) => persisted.push(r as unknown as Record<string, unknown>),
 		log: (r) => decisions.push(r),
 		notify: (t) => log.notified.push(t),
 		updateStatus: () => {},
 	};
-	return { host, log, persisted, decisions };
+	return { host, log, persisted, decisions, nativeActive };
 }
 
 function fakeLoopHost() {
@@ -127,6 +130,8 @@ function fakeLoopHost() {
 	const persisted = new Map<string, LoopRecord>();
 	const timers = new Map<number, { fn: () => void; ms: number }>();
 	let nextTimer = 1;
+	/** Whether the fake host reports a turn in progress. */
+	const turn = { running: false };
 	const host: LoopHost = {
 		fire: (prompt) => fired.push(prompt),
 		sendVisible: (t) => visible.push(t),
@@ -142,8 +147,9 @@ function fakeLoopHost() {
 		clearTimer: (handle) => timers.delete(handle as number),
 		sessionId: () => "session-1",
 		cwd: () => "/work",
+		isIdle: () => !turn.running,
 	};
-	return { host, fired, visible, persisted, timers };
+	return { host, fired, visible, persisted, timers, turn };
 }
 
 // ── config ──────────────────────────────────────────────────────────────────────────────────
@@ -782,8 +788,8 @@ test("restore re-arms only this session/cwd and runs a missed fire once", () => 
 function loopGoalHarness(over: unknown = {}) {
 	const gw = fakeGateway();
 	const cfg = cfgWith(over);
-	const { host: goalHost, log, persisted } = fakeGoalHost();
-	const { host: loopHost, fired, visible, timers } = fakeLoopHost();
+	const { host: goalHost, log, persisted, nativeActive } = fakeGoalHost();
+	const { host: loopHost, fired, visible, timers, turn } = fakeLoopHost();
 	const client = new JudgeClient(gw);
 	const goal = new GoalController(goalHost, client, cfg);
 	const loops = new LoopScheduler(loopHost, cfg, () => 0);
@@ -811,7 +817,7 @@ function loopGoalHarness(over: unknown = {}) {
 		stateFor: (r) => ({ messages: [{ role: "assistant", content: `working on ${r.condition}` }, { role: "toolResult", toolName: "bash", content: [{ type: "text", text: "1 fail" }] }], facts: "no files", activity: work.activity }),
 	};
 	const run = new LoopGoalRun(runHost, client, goal, loops, cfg, () => 0);
-	return { gw, cfg, goal, loops, run, fired, visible, escalations, log, work, timers, get record() { return record; } };
+	return { gw, cfg, goal, loops, run, fired, visible, escalations, log, work, timers, turn, nativeActive, get record() { return record; } };
 }
 
 /** One `session_stop` scoring pass answered with a normalized score (0..1 of the 0–4 ladder). */
@@ -954,18 +960,85 @@ test("a scheduled wakeup carries the condition and counts as the next iteration"
 	assert.match(h.fired[1], /Iteration 2\/5\. Last verifier score: 1\/4/);
 	assert.equal(h.record?.iteration, 2);
 });
-test("a wakeup the model scheduled survives the end-of-turn default; a turn that schedules none gets the default", async () => {
+/** One verification pass and the gate's decision on it, as `session_stop` runs them. */
+async function stopTurn(h: { run: LoopGoalRun; gw: FakeGateway; goal: GoalController }, score: number, gate = 0.05) {
+	const pending = h.run.afterTick();
+	await flush();
+	h.gw.respond(verified(score, gate));
+	const outcome = await pending;
+	return h.goal.onStop({ messages: [] }, outcome && "verdict" in outcome ? outcome.verdict : undefined);
+}
+
+test("a turn that ends in a wait the model scheduled may stop; the gate stays armed and judges the wakeup", async () => {
 	const h = loopGoalHarness();
-	await h.run.start({ condition: "tests pass", autonomous: false, maxIterations: 5 });
-	h.loops.schedule({ delaySeconds: 90, reason: "waiting for CI" });
-	await scoreTick(h, 0.25);
-	assert.equal(h.loops.dynamicLoop()?.nextFireAt, 90_000);
-	assert.equal(h.loops.dynamicLoop()?.delayReason, "waiting for CI");
+	await h.run.start({ condition: "the deploy is live", autonomous: false, maxIterations: 5 });
+	h.loops.schedule({ delaySeconds: 90, reason: "waiting for the deploy" });
 	h.loops.settle();
 
-	// The gate forces another turn; this one ends without a `loop_schedule` call.
-	await scoreTick(h, 0.25);
-	assert.equal(h.loops.dynamicLoop()?.nextFireAt, h.cfg.loop.defaultDelaySeconds * 1000);
+	assert.equal(await stopTurn(h, 0.25), undefined, "blocking a wait only makes the model burn turns until it ends");
+	assert.equal(h.goal.goal?.status, "active");
+	assert.equal(h.goal.goal?.iterations, 0, "a wait costs none of the gate's attempts");
+	assert.match(h.goal.goal?.lastReason ?? "", /^waiting until \d\d:\d\dZ \(waiting for the deploy\); Not verified yet: verifier scored 1\/4/);
+	assert.deepEqual(h.log.native, ["drop"], "a run keeps omp's goal mode out: it would start a turn the moment this one ends");
+	assert.equal(h.record?.phase, "running");
+	assert.equal(h.loops.dynamicLoop()?.nextFireAt, 90_000, "the model's wakeup is left as it scheduled it");
+	assert.ok(h.log.notified.some((t) => t.includes("scheduled a wakeup")));
+
+	// The wakeup fires: a new iteration, and no wait is in force until the model schedules one.
+	[...h.timers.values()].at(-1)!.fn();
+	assert.equal(h.record?.iteration, 2);
+	h.work.activity = 3;
+	const decision = await stopTurn(h, 0.25);
+	assert.equal(decision?.decision, "block", "a turn that just gives up is still refused");
+	assert.equal(h.loops.dynamicLoop()?.nextFireAt, h.cfg.loop.defaultDelaySeconds * 1000, "with no wait chosen, the default wakeup is armed");
+});
+test("a wait the model scheduled holds through a turn the host forces in between", async () => {
+	const h = loopGoalHarness();
+	await h.run.start({ condition: "the deploy is live", autonomous: false, maxIterations: 5 });
+	h.loops.schedule({ delaySeconds: 90, reason: "waiting for the deploy" });
+	h.loops.settle();
+	assert.equal(await stopTurn(h, 0.25), undefined);
+	h.loops.settle();
+	// Goal mode (or the user) started another turn before the wakeup; it ends without scheduling.
+	h.work.activity = 2;
+	assert.equal(await stopTurn(h, 0.25), undefined);
+	assert.equal(h.loops.dynamicLoop()?.nextFireAt, 90_000);
+});
+test("with omp's goal mode running there is no wait to have, so the stop is refused as before", async () => {
+	const h = loopGoalHarness();
+	await h.run.start({ condition: "the deploy is live", autonomous: false, maxIterations: 5 });
+	h.loops.schedule({ delaySeconds: 90, reason: "waiting for the deploy" });
+	// The user started `/goal` themselves; it continues every time a turn ends.
+	h.nativeActive.on = true;
+	assert.equal((await stopTurn(h, 0.25))?.decision, "block", "letting each of its turns through would cost a judge call apiece, forever");
+});
+test("a wakeup that falls due while a turn is running waits for the session instead of queueing a prompt", async () => {
+	const h = loopGoalHarness();
+	await h.run.start({ condition: "tests pass", autonomous: false, maxIterations: 5 });
+	// The first turn outlasts the wakeup armed when the run started.
+	h.turn.running = true;
+	const due = [...h.timers.values()].at(-1)!;
+	due.fn();
+	assert.equal(h.fired.length, 1, "no second prompt is sent into the running turn");
+	assert.equal(h.record?.iteration, 1, "and no iteration is spent on it");
+	h.turn.running = false;
+	[...h.timers.values()].at(-1)!.fn();
+	assert.equal(h.fired.length, 2);
+	assert.equal(h.record?.iteration, 2);
+});
+test("a wait does not outlast the run's limits or stand in for a verdict", async () => {
+	const capped = loopGoalHarness();
+	await capped.run.start({ condition: "never", autonomous: false, maxIterations: 1 });
+	capped.loops.schedule({ delaySeconds: 90, reason: "waiting" });
+	assert.equal(await stopTurn(capped, 0.25), undefined);
+	assert.equal(capped.record?.phase, "exhausted", "waiting again at the iteration cap ends the run");
+	assert.equal(capped.goal.goal?.status, "paused");
+
+	const done = loopGoalHarness();
+	await done.run.start({ condition: "tests pass", autonomous: false, maxIterations: 5 });
+	done.loops.schedule({ delaySeconds: 90, reason: "waiting" });
+	assert.equal(await stopTurn(done, 1, 0.97), undefined);
+	assert.equal(done.record?.phase, "succeeded", "a verified turn succeeds whether or not a wakeup was scheduled");
 });
 test("--budget ends the run on tokens spent since it started, not on iterations", async () => {
 	const h = loopGoalHarness();
@@ -1464,12 +1537,13 @@ function fakeSession(sessionId: string, journal: BranchEntryLike[] = [], gw: Gat
 	/** Whether the fake host reports a turn in progress. */
 	const turn = { running: false };
 	let command: { handler(args: string, ctx: unknown): Promise<void> } | undefined;
+	let loopSchedule: { execute(id: string, params: unknown): Promise<unknown> } | undefined;
 	let active = ["read"];
 	const anySchema: unknown = new Proxy(() => {}, { get: () => anySchema, apply: () => anySchema });
 	const pi = {
 		on: (name: string, fn: (event: unknown, ctx: unknown) => unknown) => void (handlers[name] = fn),
 		registerCommand: (_name: string, c: typeof command) => void (command = c),
-		registerTool: () => {},
+		registerTool: (tool: typeof loopSchedule) => void (loopSchedule = tool),
 		registerMessageRenderer: () => {},
 		zod: anySchema,
 		sendMessage: (m: { content: string }, o: { triggerTurn: boolean }) => void sent.push({ content: m.content, triggerTurn: o.triggerTurn }),
@@ -1504,6 +1578,8 @@ function fakeSession(sessionId: string, journal: BranchEntryLike[] = [], gw: Gat
 		},
 		start: () => handlers.session_start({}, ctx),
 		emit: (name: string, event: unknown) => handlers[name](event, ctx),
+		/** The model calling `loop_schedule`. */
+		tool: (params: unknown) => loopSchedule!.execute("call", params),
 		goal: () => projectGoal(journal),
 		stop: () => handlers.session_stop({ signal: new AbortController().signal, messages: [], last_assistant_message: { content: "done", stopReason: "stop" } }, ctx),
 		agentEnd: () => handlers.agent_end({}, ctx),
@@ -1575,6 +1651,33 @@ test("goal mode is driven directly where the host allows it: entered on arming, 
 	await flush();
 	assert.deepEqual(mode.calls, ["enter", "drop"]);
 	assert.equal(s.sent.some((m) => /goal\(\{op:/.test(m.content) || /Call the `goal` tool/.test(m.content)), false, "the model is never asked to run goal mode");
+	await s.shutdown();
+});
+test("a loop-goal run does not enter goal mode, and a scheduled wait ends its turn through the real stop hook", async () => {
+	const gw = fakeGateway();
+	const mode = fakeGoalMode(() => false);
+	const s = fakeSession("wire-wait", [], gw, mode);
+	await s.start();
+	await s.cmd("the deploy is live");
+	assert.deepEqual(mode.calls, [], "goal mode would start a new turn the moment the waiting one ended");
+	s.turn.running = true;
+	await s.tool({ delaySeconds: 90, reason: "waiting for the deploy" });
+	const stopping = s.stop();
+	await flush();
+	gw.respond(verified(0.25));
+	assert.equal(await stopping, undefined, "the scheduled wait lets the stop through");
+	assert.equal(gw.requests.length, 1);
+	assert.equal(s.goal()?.status, "active");
+	assert.equal(s.run()?.phase, "running");
+	s.turn.running = false;
+	await s.agentEnd();
+
+	// The wakeup is the run's next iteration.
+	const ticks = () => s.sent.filter((m) => m.content.includes("<stop_condition>")).length;
+	assert.equal(ticks(), 1);
+	[...s.timers].find((t) => t.ms >= 1000)!.fn();
+	assert.equal(ticks(), 2);
+	assert.equal(s.run()?.iteration, 2);
 	await s.shutdown();
 });
 test("with no native goal running, nothing asks the model to complete or drop one", async () => {

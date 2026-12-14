@@ -246,10 +246,15 @@ export interface LoopHost {
 	clearTimer(handle: unknown): void;
 	sessionId(): string;
 	cwd(): string;
+	/** False while a turn is running. */
+	isIdle(): boolean;
 }
 
 /** The longest delay a timer can hold: a 32-bit millisecond count. A longer one fires immediately. */
 export const MAX_TIMER_MS = 2 ** 31 - 1;
+
+/** How long a wakeup that falls due while a turn is running waits before trying again. */
+export const BUSY_RETRY_MS = 15_000;
 
 /** Reminders one tick may cost the model before the scheduler arms the next wakeup itself. */
 export const KEEPALIVE_MAX_BLOCKS = 3;
@@ -267,8 +272,6 @@ export class LoopScheduler {
 	private readonly stoppedByModel = new Set<string>();
 	/** Keepalive blocks spent on each loop's current tick. */
 	private readonly nudges = new Map<string, number>();
-	/** Dynamic loops whose next wakeup the model chose itself during the current turn. */
-	private readonly paced = new Set<string>();
 	/** Text of the next `/loop-goal` tick, owned by the run; `undefined` when no run is active. */
 	private loopGoalTick: (() => string | undefined) | undefined;
 
@@ -297,6 +300,13 @@ export class LoopScheduler {
 	/** The session's self-paced loop (Claude allows one). */
 	dynamicLoop(): LoopRecord | undefined {
 		return [...this.loops.values()].find((l) => l.kind === "dynamic");
+	}
+
+	/** The wakeup the model scheduled for the self-paced loop, while it is still ahead: a deliberate wait. */
+	modelWakeup(): { at: number; reason: string } | undefined {
+		const record = this.dynamicLoop();
+		if (!record?.pacedByModel || record.nextFireAt <= this.now()) return undefined;
+		return { at: record.nextFireAt, reason: record.delayReason };
 	}
 
 	private arm(record: LoopRecord): void {
@@ -416,11 +426,19 @@ export class LoopScheduler {
 			this.stop(record.id, `expired after ${this.cfg.loop.expiryDays} days`);
 			return;
 		}
+		// A wakeup is for a session that stopped. Fired into a running turn its prompt queues
+		// behind that turn and counts as an iteration of work nobody was waiting on.
+		if (!this.host.isIdle()) {
+			record.nextFireAt = this.now() + BUSY_RETRY_MS;
+			this.arm(record);
+			return;
+		}
 		if (record.kind === "fixed") {
 			record.nextFireAt = nextCronFire(record.cron, new Date(this.now()));
 			this.arm(record);
 		} else {
 			record.nextFireAt = 0;
+			record.pacedByModel = false;
 			this.pending.add(record.id);
 		}
 		this.run(record);
@@ -429,13 +447,11 @@ export class LoopScheduler {
 	/**
 	 * `loop_schedule` from the model: arm the next wakeup, or stop the loop.
 	 * `delaySeconds` is clamped to the configured window. With `fallback`, the call is the
-	 * extension's own end-of-turn default and yields to a wakeup the model chose in that turn.
+	 * extension's own default, not a wait the model chose.
 	 */
 	schedule(opts: { delaySeconds?: number; reason?: string; prompt?: string; stop?: boolean; noop?: boolean; loopId?: string; fallback?: boolean }): { ok: boolean; text: string } {
 		const record = (opts.loopId ? this.loops.get(opts.loopId) : undefined) ?? this.dynamicLoop();
 		if (!record) return { ok: false, text: "No self-paced loop is active in this session; nothing was scheduled." };
-		if (opts.fallback && this.paced.delete(record.id) && record.nextFireAt > this.now())
-			return { ok: true, text: `Kept the wakeup the model scheduled: ${record.delayReason}` };
 		if (opts.stop) {
 			this.stoppedByModel.add(record.id);
 			this.stop(record.id, "the model reported its work finished");
@@ -449,7 +465,7 @@ export class LoopScheduler {
 		const reason = typeof opts.reason === "string" ? opts.reason.trim() : "";
 		if (!reason) return { ok: false, text: "loop_schedule needs a one-sentence `reason` for the chosen delay." };
 		if (record.kind === "fixed") return { ok: false, text: "This loop is on a fixed interval; its schedule is not model-controlled." };
-		if (!opts.fallback) this.paced.add(record.id);
+		record.pacedByModel = !opts.fallback;
 		record.delaySeconds = delay;
 		record.delayReason = reason;
 		record.noopStreak = opts.noop ? record.noopStreak + 1 : 0;
@@ -468,7 +484,6 @@ export class LoopScheduler {
 
 	/** A turn ended: a pending dynamic tick has now had its chance to schedule. */
 	settle(): void {
-		this.paced.clear();
 		for (const id of [...this.pending]) {
 			const record = this.loops.get(id);
 			if (!record || record.nextFireAt > 0) this.pending.delete(id);
@@ -511,7 +526,6 @@ export class LoopScheduler {
 			this.timers.delete(id);
 		}
 		this.pending.delete(id);
-		this.paced.delete(id);
 		this.nudges.delete(id);
 		this.loops.delete(id);
 		const stopped: LoopRecord = { ...record, nextFireAt: 0, stoppedAt: this.now(), stopReason: reason };

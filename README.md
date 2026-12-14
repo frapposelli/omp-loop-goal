@@ -95,7 +95,8 @@ Flags:
 - `--max-iterations N` caps the run's ticks (the first one and every wakeup).
 - `--budget N` is a token budget. The run ends as exhausted once the session has spent N tokens
   since it started, counting input, output and cache writes of every assistant turn; cache reads
-  are not counted. The same number is passed to native goal mode as its `token_budget`.
+  are not counted. On `/loop-goal goal` there is no run to count for, and the number is passed
+  to native goal mode as its `token_budget` instead.
 - `--autonomous` (or `loop.autonomous` in the config) marks the run as unattended: its first tick
   carries the autonomous preamble and later ticks a one-line reminder of its rule on irreversible
   actions. On `/loop-goal loop` the setting wraps your prompt in the same framing.
@@ -144,8 +145,14 @@ as "the model gave up".
 
 ## Native goal mode
 
-The gate arms OMP's own goal mode alongside itself, with an objective in OMP's `/guided-goal`
-structure so the built-in continuation audit applies.
+A gate-only goal (`/loop-goal goal …`) arms OMP's own goal mode alongside itself, with an objective
+in OMP's `/guided-goal` structure so the built-in continuation audit applies.
+
+A `/loop-goal` run does not, and ends a native goal that is running when it starts. Goal mode
+starts a new turn the moment one ends and cannot be paused from inside a turn, so a run under it
+could never wait for a wakeup: every stop would be followed by another turn and another judge
+call. The run already has what goal mode provides: the gate continues unfinished work, and
+`--budget` caps its spend.
 
 In an interactive session the extension drives goal mode directly through `ctx.sessionModes`: it
 enters the mode when a gate is armed, and pauses, resumes or drops it with the gate. Goal mode
@@ -245,8 +252,18 @@ overrides the path; `OMP_LOOP_GOAL_STATE` overrides the state directory
   own `loop_schedule({stop:true})`) reports at once. A report produced during a final stop is
   journaled and shown when that stop settles, with a marker so a later session start cannot replay
   an old success.
-- **The model's pacing wins.** A `/loop-goal` turn that calls `loop_schedule` keeps the delay it
-  chose; a turn that ends without scheduling is re-armed at `loop.defaultDelaySeconds`.
+- **A scheduled wait is not quitting.** When a `/loop-goal` turn ends unverified but the model
+  scheduled its own wakeup with `loop_schedule`, the gate lets the stop through and says so: the
+  work is waiting on something outside the session, and blocking would only make the model sleep
+  or poll until then. The gate stays armed, the wait costs none of its attempts, and the wakeup's
+  turn is judged like any other; a turn that ends unverified without a wakeup of its own is still
+  blocked. Each wakeup counts against `--max-iterations`, so waiting cannot go on forever. The
+  model's wakeup stays as scheduled until it fires; only a turn with none armed gets
+  `loop.defaultDelaySeconds`. If you started OMP's own `/goal` yourself, there is no wait to have
+  and the gate blocks as before.
+- **Wakeups wait for an idle session.** One that falls due while a turn is still running is
+  retried every 15 seconds instead of queueing a prompt behind that turn and counting an
+  iteration.
 - **Loops are persisted per session**, in `loops/<session-id>.json` under the state directory, so
   concurrent sessions never overwrite each other's schedules. Files untouched for longer than
   `loop.expiryDays` are removed at session start.
@@ -285,7 +302,7 @@ injected.
 BUN_BE_BUN=1 omp test/run.ts     # using the omp binary as Bun
 ```
 
-110 tests: config merge/validation, branch projection, prompt sentinels and caps, all documented
+115 tests: config merge/validation, branch projection, prompt sentinels and caps, all documented
 `/loop` parsing examples and cron rounding, cron evaluation, judge parsing/timeout/HTTP/backoff, gate
 transitions (met, not-met, impossible, fail-open, capped), scheduler behaviour (arming, clamping,
 keepalive, restore), the combined run (success, feedback, cap, stall, escalation, wakeups), model-stop

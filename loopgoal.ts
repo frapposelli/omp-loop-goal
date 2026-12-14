@@ -20,7 +20,7 @@ export interface LoopGoalHost {
 	notify(text: string, level?: "info" | "warning" | "error"): void;
 	updateStatus(): void;
 	persist(record: LoopGoalRecord): void;
-	/** Arm the default next wakeup, unless the model already scheduled one this turn. */
+	/** Arm the next wakeup at the extension's default delay. */
 	scheduleTick(delaySeconds: number, reason: string, prompt: string): boolean;
 	stopLoops(reason: string): void;
 	/** Send the tick text now (first iteration), starting a turn. */
@@ -90,7 +90,7 @@ export class LoopGoalRun {
 
 	/** Start a run; the first tick fires immediately. */
 	async start(input: { condition: string; autonomous: boolean; maxIterations: number; budget?: number }): Promise<{ ok: true } | { ok: false; error: string }> {
-		const activation = await this.gate.activate(input.condition, { maxIterations: input.maxIterations, budget: input.budget });
+		const activation = await this.gate.activate(input.condition, { maxIterations: input.maxIterations, native: false });
 		if (!activation.ok) return activation;
 		const now = this.now();
 		const record: LoopGoalRecord = {
@@ -269,6 +269,10 @@ export class LoopGoalRun {
 				return { verdict };
 			}
 		}
+		// The model's own wakeup, still ahead, is the run's next step: leave it armed and tell the
+		// gate this turn ended in a wait. Otherwise arm the default one.
+		const wakeup = this.loops.modelWakeup();
+		if (wakeup) return { verdict: { ...verdict, wait: { until: wakeup.at, reason: wakeup.reason } } };
 		this.scheduleNext(reason);
 		return { verdict };
 	}
@@ -305,7 +309,7 @@ export class LoopGoalRun {
 		this.verifyStopped = !succeeded;
 	}
 
-	/** Arm the next dynamic wakeup at the default delay; a `loop_schedule` call from the turn that just ended wins. */
+	/** Arm the next dynamic wakeup at the default delay. */
 	private scheduleNext(reason: string): void {
 		const ok = this.host.scheduleTick(this.cfg.loop.defaultDelaySeconds, reason || "next iteration", LOOP_GOAL_SENTINEL);
 		if (!ok) {

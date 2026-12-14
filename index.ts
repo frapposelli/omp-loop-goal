@@ -157,6 +157,7 @@ export function registerLoopGoal(pi: ExtensionAPI, transport: GatewayTransport =
 			}
 		},
 		endNativeGoal: (action) => endNativeGoal(action),
+		nativeGoalActive: () => nativeGoalState() === "active",
 		persist: (record) => pi.appendEntry(GOAL_ENTRY, record),
 		log: (row) => {
 			if (!cfg.logging.decisions) return;
@@ -206,6 +207,7 @@ export function registerLoopGoal(pi: ExtensionAPI, transport: GatewayTransport =
 		},
 		sessionId: () => sessionId,
 		cwd: () => cwd,
+		isIdle: () => isIdle(),
 	};
 
 	const goal = new GoalController(goalHost, client, cfg);
@@ -283,21 +285,7 @@ export function registerLoopGoal(pi: ExtensionAPI, transport: GatewayTransport =
 				// Once shown, a report must never be replayed by a later session start.
 				if (message.reportId) pi.appendEntry(FINAL_REPORT_DELIVERED_ENTRY, { ref: message.reportId, ts: Date.now() });
 			}
-			const action = nativeTodo;
-			const modes = lastActive?.sessionModes;
-			if (action && modes) {
-				nativeTodo = undefined;
-				void modes.set({ mode: "goal", action }).then(
-					(result) => {
-						// A turn began first: the transition is still owed.
-						if (!result.ok && result.code === "busy") {
-							nativeTodo ??= action;
-							flushWhenIdle();
-						}
-					},
-					(err: unknown) => pi.logger?.debug?.(`loop-goal: goal mode ${action}: ${(err as Error)?.message}`),
-				);
-			}
+			applyNativeTodo();
 		}
 		armFlush();
 	}
@@ -335,6 +323,24 @@ export function registerLoopGoal(pi: ExtensionAPI, transport: GatewayTransport =
 		} else {
 			sendHidden(NATIVE_INSTRUCTION[action]);
 		}
+	}
+
+	/** Run the goal-mode transition that is owed, if the host will take it now. */
+	function applyNativeTodo(): void {
+		const action = nativeTodo;
+		const modes = lastActive?.sessionModes;
+		if (!action || !modes) return;
+		nativeTodo = undefined;
+		void modes.set({ mode: "goal", action }).then(
+			(result) => {
+				// A turn is running: the transition is still owed.
+				if (!result.ok && result.code === "busy") {
+					nativeTodo ??= action;
+					armFlush();
+				}
+			},
+			(err: unknown) => pi.logger?.debug?.(`loop-goal: goal mode ${action}: ${(err as Error)?.message}`),
+		);
 	}
 
 	/** Visible text that starts a turn when the session is idle. */

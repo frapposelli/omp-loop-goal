@@ -21,6 +21,8 @@ export interface GoalHost {
 	armNativeGoal(objective: string, tokenBudget?: number): Promise<boolean>;
 	/** Move omp's goal mode along with the gate. A no-op when no native goal is running. */
 	endNativeGoal(action: NativeGoalAction): void;
+	/** True while omp's goal mode is running: it starts a new turn every time one ends. */
+	nativeGoalActive(): boolean;
 	persist(record: GoalRecord): void;
 	log(record: {
 		kind: "goal-gate" | "goal-impossible" | "judge-error";
@@ -128,6 +130,11 @@ export interface GateVerdict {
 	latencyMs: number;
 	/** Why a negative verdict is negative, when more than the gate question decided it. */
 	detail?: string;
+	/**
+	 * Set on a negative verdict when the run's loop has a wakeup the model scheduled itself: the
+	 * work is waiting on something, and will be checked again when it wakes.
+	 */
+	wait?: { until: number; reason: string };
 }
 
 /** The gate: evaluated on every main-session stop while a goal is active. */
@@ -153,8 +160,13 @@ export class GoalController {
 		this.gateDisabled = record?.status === "capped";
 	}
 
-	/** Arm (or re-arm) the gate. Returns the record, or an error string the command shows. */
-	async activate(raw: string, opts: { maxIterations?: number; budget?: number } = {}): Promise<{ ok: true; goal: GoalRecord; replaced: boolean; nativeGoal: boolean } | { ok: false; error: string }> {
+	/**
+	 * Arm (or re-arm) the gate. Returns the record, or an error string the command shows.
+	 * `native: false` keeps omp's own goal mode out of it (and ends one that is running). A
+	 * loop-goal run needs that: goal mode continues the moment a turn ends and cannot be paused
+	 * from inside one, so with it armed a run could never wait for its wakeup.
+	 */
+	async activate(raw: string, opts: { maxIterations?: number; budget?: number; native?: boolean } = {}): Promise<{ ok: true; goal: GoalRecord; replaced: boolean; nativeGoal: boolean } | { ok: false; error: string }> {
 		const check = checkCondition(raw, this.cfg.goal.conditionCharCap);
 		if (!check.ok || !check.condition) return { ok: false, error: check.error ?? "invalid condition" };
 		const previous = this.record;
@@ -176,7 +188,8 @@ export class GoalController {
 		this.host.persist(goal);
 		this.host.updateStatus();
 		let nativeGoal = false;
-		if (this.cfg.goal.useNativeGoal && !(previous && previous.status === "active" && !replaced)) {
+		if (opts.native === false) this.host.endNativeGoal("drop");
+		else if (this.cfg.goal.useNativeGoal && !(previous && previous.status === "active" && !replaced)) {
 			nativeGoal = await this.host.armNativeGoal(buildObjective(goal.condition), opts.budget ? Math.round(opts.budget) : undefined);
 		}
 		return { ok: true, goal, replaced, nativeGoal };
@@ -282,6 +295,22 @@ export class GoalController {
 			});
 			this.host.sendVisible(`Goal met: ${goal.condition}`);
 			this.host.endNativeGoal("complete");
+			return undefined;
+		}
+
+		// Not satisfied, but the model scheduled its own wakeup: it is waiting, not quitting. Blocking
+		// would only make it burn turns until then, so the stop goes through. Nothing is conceded:
+		// the gate stays armed, this costs none of its attempts, and the wakeup is judged in turn.
+		// With omp's goal mode running there is no wait to have: it would start the next turn at
+		// once, and each of those would be let through here, a judge call apiece.
+		if (verdict.wait && !this.host.nativeGoalActive()) {
+			const until = new Date(verdict.wait.until).toISOString().slice(11, 16);
+			const reason = `waiting until ${until}Z (${verdict.wait.reason}); ${verdict.detail ?? `not satisfied (p=${verdict.probability.toFixed(2)})`}`;
+			this.record = { ...goal, lastReason: reason, updatedAt: this.now() };
+			this.host.persist(this.record);
+			this.host.updateStatus();
+			this.host.log({ kind: "goal-gate", goalId: goal.id, judgeModel: verdict.model ?? null, verdict: "waiting", reason, latencyMs: verdict.latencyMs, iteration: goal.iterations });
+			this.host.notify(`loop-goal: not verified yet; the stop is allowed because the model scheduled a wakeup at ${until}Z (${verdict.wait.reason}).`, "info");
 			return undefined;
 		}
 

@@ -126,7 +126,7 @@ export const LOOP_GOAL_TICK = `Work autonomously toward this stop condition:
 
 {{feedbackBlock}}Iteration {{iteration}} of at most {{maxIterations}}. The stop gate blocks finishing until the condition holds, and a separate verifier scores the result. Prefer doing the work over describing it: run the commands, inspect the files, quote the evidence.
 
-End this turn by calling \`loop_schedule\` with the delay until the next run ({{minDelay}}–{{maxDelay}} seconds) and a one-sentence reason.`;
+End this turn by calling \`loop_schedule\` with the delay until the next run ({{minDelay}}–{{maxDelay}} seconds) and a one-sentence reason. When the next step is to wait for something outside this session (a build, a review, a deploy), schedule the wakeup for when it is worth checking and end the turn: a scheduled wait is let through, and the condition is checked again when you wake. Do not sleep or poll to pass the time.`;
 
 /** Prefix of an autonomous `/loop-goal` run's later ticks: the preamble's rule, not the preamble again. */
 export const AUTONOMOUS_GOAL_REMINDER = `You are on a timer; the user is away. Act on what the conversation already established; keep irreversible actions (push, delete, send) for work the transcript clearly authorized.`;
