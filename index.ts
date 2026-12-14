@@ -5,7 +5,8 @@ import * as fs from "node:fs";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import { loadConfig, configPath, stateDir, type LoopGoalConfig } from "./config.ts";
 import { handleLoopGoalCommand, type CommandContext } from "./commands.ts";
-import { GoalController, type GoalHost, type StopEvent } from "./goal.ts";
+import { GoalController, type GoalHost, type NativeGoalAction, type StopEvent } from "./goal.ts";
+import { GOAL_ARM_INSTRUCTION, GOAL_COMPLETE_INSTRUCTION, GOAL_DROP_INSTRUCTION, GOAL_PAUSE_INSTRUCTION, GOAL_RESUME_INSTRUCTION, fill } from "./prompts.ts";
 import { StdioGateway, defaultGatewayCommand, type GatewayTransport } from "./gateway.ts";
 import { JudgeClient } from "./judge.ts";
 import { LoopScheduler, type LoopHost } from "./loop.ts";
@@ -19,6 +20,15 @@ const STATUS_KEY = "loop-goal";
 const REPORT_TYPE = "omp-loop-goal.report";
 const LOOPS_DIR = "loops";
 const DECISIONS_FILE = "decisions.jsonl";
+/** How often a queued message or mode change re-checks whether the session has gone idle. */
+const IDLE_POLL_MS = 250;
+/** The request asked of the model when goal mode cannot be driven directly. */
+const NATIVE_INSTRUCTION: Record<NativeGoalAction, string> = {
+	complete: GOAL_COMPLETE_INSTRUCTION,
+	drop: GOAL_DROP_INSTRUCTION,
+	pause: GOAL_PAUSE_INSTRUCTION,
+	resume: GOAL_RESUME_INSTRUCTION,
+};
 
 /**
  * One file per session. A file shared by every session is rewritten by whichever persists last,
@@ -95,10 +105,16 @@ export function registerLoopGoal(pi: ExtensionAPI, transport: GatewayTransport =
 	/** True while the `session_stop` handler runs: a visible message sent then is dropped by the host. */
 	let stopping = false;
 	/**
-	 * Reports owed to the transcript, oldest first. A single slot dropped a superseded report
-	 * without ever marking it delivered, so it would resurface on a later session start.
+	 * Visible messages owed to the transcript, oldest first. A message posted while a turn runs is
+	 * queued behind it by the host and then starts a turn of its own, so they wait here until the
+	 * session is idle. `reportId` marks a journalled final report, recorded as delivered once shown.
 	 */
-	let pendingReports: Array<{ id: string; text: string }> = [];
+	const outbox: Array<{ text: string; reportId?: string }> = [];
+	/** A goal-mode transition owed to omp, run once the session is idle (it refuses while a turn runs). */
+	let nativeTodo: "drop" | "pause" | "resume" | undefined;
+	/** omp's goal mode as last reported by `goal_updated`, for sessions without `ctx.sessionModes`. */
+	let nativeGoal: "inactive" | "active" | "paused" = "inactive";
+	let flushArmed = false;
 	/**
 	 * Set when we asked the model to arm native goal mode and no `goal_updated` has confirmed it.
 	 * Sending the instruction is not evidence the model acted on it: `goal` then reports no goal.
@@ -113,26 +129,34 @@ export function registerLoopGoal(pi: ExtensionAPI, transport: GatewayTransport =
 	const client = new JudgeClient(transport);
 
 	const goalHost: GoalHost = {
-		sendHidden: (text) => sendHidden(text),
 		sendVisible: (text) => sendVisible(text),
 		sendVisibleTurn: (text) => sendVisibleTurn(text),
-		armNativeGoalTool: async () => {
+		armNativeGoal: async (objective, tokenBudget) => {
 			try {
-				const active = pi.getActiveTools();
-				if (active.includes("goal")) {
-					awaitGoalConfirm = true;
-					return true;
+				// Interactive sessions can enter goal mode directly; that needs no cooperation from the model.
+				const modes = lastActive?.sessionModes;
+				if (modes) {
+					const entered = await modes.set({ mode: "goal", action: "enter", objective, ...(tokenBudget ? { tokenBudget } : {}) });
+					if (entered.ok) return true;
+					// Refused for good (goal mode off, another mode in the way): there is no native goal to have.
+					if (entered.code !== "busy") {
+						pi.logger?.debug?.(`loop-goal: goal mode refused (${entered.code}): ${entered.message}`);
+						return false;
+					}
 				}
-				// omp ships the goal tool inactive; goal mode cannot be armed without it.
-				await pi.setActiveTools([...active, "goal"]);
-				const ok = pi.getActiveTools().includes("goal");
-				if (ok) awaitGoalConfirm = true;
-				return ok;
+				// Otherwise the model has to arm it. omp ships the goal tool inactive.
+				const active = pi.getActiveTools();
+				if (!active.includes("goal")) await pi.setActiveTools([...active, "goal"]);
+				if (!pi.getActiveTools().includes("goal")) return false;
+				awaitGoalConfirm = true;
+				sendHidden(fill(GOAL_ARM_INSTRUCTION, { budgetClause: tokenBudget ? ` and \`token_budget: ${tokenBudget}\`` : "", objective }));
+				return true;
 			} catch (err) {
-				pi.logger?.debug?.(`loop-goal: cannot activate the goal tool: ${(err as Error)?.message}`);
+				pi.logger?.debug?.(`loop-goal: cannot arm goal mode: ${(err as Error)?.message}`);
 				return false;
 			}
 		},
+		endNativeGoal: (action) => endNativeGoal(action),
 		persist: (record) => pi.appendEntry(GOAL_ENTRY, record),
 		log: (row) => {
 			if (!cfg.logging.decisions) return;
@@ -195,9 +219,8 @@ export function registerLoopGoal(pi: ExtensionAPI, transport: GatewayTransport =
 		report: (text) => {
 			const id = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 7)}`;
 			pi.appendEntry(FINAL_REPORT_ENTRY, { id, text, ts: Date.now() });
-			pendingReports.push({ id, text });
-			// Outside a stop nothing drops the message, and no `agent_end` may follow to deliver it.
-			if (!stopping) deliverPendingReport();
+			outbox.push({ text, reportId: id });
+			flushWhenIdle();
 		},
 		notify: (text, level) => {
 			if (lastActive?.hasUI) lastActive.ui.notify(text, level ?? "info");
@@ -237,10 +260,81 @@ export function registerLoopGoal(pi: ExtensionAPI, transport: GatewayTransport =
 	const run = new LoopGoalRun(loopGoalHost, client, goal, loops, cfg);
 
 	// ── delivery helpers ───────────────────────────────────────────────────────────────────
-	/** Visible text only. It never starts a turn: a status line must not cost a model call, and under an active gate the turn it started would be judged and blocked. */
+	/**
+	 * Visible text only. It never starts a turn: a status line must not cost a model call, and under
+	 * an active gate the turn it started would be judged and blocked. Shown at once when the session
+	 * is idle, otherwise as soon as it is.
+	 */
 	function sendVisible(text: string): void {
 		if (!text) return;
-		pi.sendMessage({ customType: REPORT_TYPE, content: text, display: true }, { deliverAs: "followUp", triggerTurn: false });
+		outbox.push({ text });
+		flushWhenIdle();
+	}
+
+	function isIdle(): boolean {
+		return !stopping && lastActive?.isIdle() === true;
+	}
+
+	/** Deliver what waits for an idle session, now if it is idle, else on the next check. */
+	function flushWhenIdle(): void {
+		if (isIdle()) {
+			for (const message of outbox.splice(0)) {
+				pi.sendMessage({ customType: REPORT_TYPE, content: message.text, display: true }, { deliverAs: "followUp", triggerTurn: false });
+				// Once shown, a report must never be replayed by a later session start.
+				if (message.reportId) pi.appendEntry(FINAL_REPORT_DELIVERED_ENTRY, { ref: message.reportId, ts: Date.now() });
+			}
+			const action = nativeTodo;
+			const modes = lastActive?.sessionModes;
+			if (action && modes) {
+				nativeTodo = undefined;
+				void modes.set({ mode: "goal", action }).then(
+					(result) => {
+						// A turn began first: the transition is still owed.
+						if (!result.ok && result.code === "busy") {
+							nativeTodo ??= action;
+							flushWhenIdle();
+						}
+					},
+					(err: unknown) => pi.logger?.debug?.(`loop-goal: goal mode ${action}: ${(err as Error)?.message}`),
+				);
+			}
+		}
+		armFlush();
+	}
+
+	/** Check again shortly, if anything still waits. */
+	function armFlush(): void {
+		if ((!outbox.length && !nativeTodo) || flushArmed || !timerCtx) return;
+		flushArmed = true;
+		const handle = timerCtx.setTimeout(() => {
+			timers.delete(handle);
+			flushArmed = false;
+			flushWhenIdle();
+		}, IDLE_POLL_MS);
+		timers.add(handle);
+	}
+
+	/** omp's goal mode right now: asked directly where the host exposes it, else as last reported. */
+	function nativeGoalState(): "inactive" | "active" | "paused" {
+		return lastActive?.sessionModes?.getState().goal ?? nativeGoal;
+	}
+
+	/**
+	 * Keep omp's goal mode in step with the gate. Nothing is done unless a native goal is actually
+	 * running: an instruction to complete or drop a goal that does not exist rides into the user's
+	 * next prompt and is answered instead of it.
+	 */
+	function endNativeGoal(action: NativeGoalAction): void {
+		if (!cfg.goal.useNativeGoal) return;
+		const state = nativeGoalState();
+		if (state === "inactive" || (action === "pause" && state !== "active") || (action === "resume" && state !== "paused")) return;
+		if (lastActive?.sessionModes) {
+			// Direct control has no `complete`: the judge already verified, so the mode just ends.
+			nativeTodo = action === "complete" ? "drop" : action;
+			flushWhenIdle();
+		} else {
+			sendHidden(NATIVE_INSTRUCTION[action]);
+		}
 	}
 
 	/** Visible text that starts a turn when the session is idle. */
@@ -266,7 +360,7 @@ export function registerLoopGoal(pi: ExtensionAPI, transport: GatewayTransport =
 	/** Queue any report the journal says is still owed to the transcript. */
 	function pendingFinalReport(branch: readonly BranchEntryLike[]): void {
 		const found = undeliveredFinalReport(branch);
-		if (found) pendingReports.push(found);
+		if (found) outbox.push({ text: found.text, reportId: found.id });
 	}
 
 	function branchNow(): readonly BranchEntryLike[] {
@@ -318,7 +412,7 @@ export function registerLoopGoal(pi: ExtensionAPI, transport: GatewayTransport =
 			},
 			sendVisible: (text) => sendVisible(text),
 			sendVisibleTurn: (text) => sendVisibleTurn(text),
-			sendHidden: (text) => sendHidden(text),
+			endNativeGoal: (action) => endNativeGoal(action),
 			notify: (text, level) => {
 				if (lastActive?.hasUI) lastActive.ui.notify(text, level ?? "info");
 			},
@@ -340,7 +434,7 @@ export function registerLoopGoal(pi: ExtensionAPI, transport: GatewayTransport =
 			cwd = ctx.cwd;
 			const branch = branchNow();
 			goal.restore(projectGoal(branch));
-			pendingReports = [];
+			outbox.length = 0;
 			pendingFinalReport(branch);
 			loopGoalRecord = projectLoopGoal(branch);
 			run.restore(loopGoalRecord);
@@ -386,7 +480,9 @@ export function registerLoopGoal(pi: ExtensionAPI, transport: GatewayTransport =
 			loops.settle();
 			modelGoalCall = false;
 			checkGoalConfirm(ctx);
-			deliverPendingReport();
+			// Not from inside this handler: the host is still settling the turn, and a message
+			// posted now is drawn twice. The next idle check delivers what is queued.
+			armFlush();
 			await runTickerPass(ctx);
 		} catch (err) {
 			pi.logger?.error?.(`loop-goal agent_end: ${(err as Error)?.message}`);
@@ -402,18 +498,6 @@ export function registerLoopGoal(pi: ExtensionAPI, transport: GatewayTransport =
 		awaitGoalConfirm = false;
 		if (!goal.goal || ctx.agent?.kind !== "main") return;
 		if (ctx.hasUI) ctx.ui.notify("loop-goal: omp did not report an active native goal; the judge stop gate is enforcing the condition on its own.", "warning");
-	}
-
-	/** The host drops visible messages emitted inside the final `session_stop`; send them later. */
-	function deliverPendingReport(): void {
-		const owed = pendingReports;
-		if (!owed.length) return;
-		pendingReports = [];
-		for (const report of owed) {
-			sendVisible(report.text);
-			// Once shown, the report must never be replayed by a later session start.
-			if (report.id) pi.appendEntry(FINAL_REPORT_DELIVERED_ENTRY, { ref: report.id, ts: Date.now() });
-		}
 	}
 
 	pi.on("session_shutdown", async () => {
@@ -436,6 +520,7 @@ export function registerLoopGoal(pi: ExtensionAPI, transport: GatewayTransport =
 			const payload = event as unknown as { goal?: { status?: string; objective?: string } | null };
 			const status = payload.goal?.status;
 			if (payload.goal) awaitGoalConfirm = false;
+			nativeGoal = !payload.goal || status === "complete" ? "inactive" : status === "paused" ? "paused" : "active";
 			const own = goal.goal;
 			if (!payload.goal && own && own.status === "active" && modelGoalCall) {
 				// The worker dropped the native goal itself. Only the user may release the gate.
@@ -500,7 +585,11 @@ export function registerLoopGoal(pi: ExtensionAPI, transport: GatewayTransport =
 			timerCtx = ctx;
 			try {
 				const text = await handleLoopGoalCommand(typeof args === "string" ? args : "", commandContext());
-				if (text) sendVisible(text);
+				if (!text) return;
+				// A command's answer is feedback for whoever typed it, wanted now. With a turn running
+				// it cannot enter the transcript without waiting, so it is shown as a notice instead.
+				if (isIdle() || !ctx.hasUI) sendVisible(text);
+				else ctx.ui.notify(text, "info");
 			} catch (err) {
 				if (ctx.hasUI) ctx.ui.notify(`loop-goal: ${(err as Error)?.message ?? err}`, "error");
 			}

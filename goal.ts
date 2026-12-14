@@ -4,19 +4,23 @@
 import type { LoopGoalConfig } from "./config.ts";
 import type { JudgeClient } from "./judge.ts";
 import { JudgeError } from "./judge.ts";
-import { GOAL_ARM_INSTRUCTION, GOAL_COMPLETE_INSTRUCTION, Q, buildObjective, fill, goalGateQuestion, goalImpossibleQuestion } from "./prompts.ts";
+import { Q, buildObjective, goalGateQuestion, goalImpossibleQuestion } from "./prompts.ts";
 import { TOOL_ROLE, contentText, judgeMessage, type MessageLike } from "./state.ts";
 import { fitText, newId, normalizeForHash, redact } from "./textutil.ts";
 import type { GoalRecord, JudgeState, RecentMessage } from "./types.ts";
 
+/** A transition the extension asks of omp's own goal mode. `complete` ends it because the judge verified the condition. */
+export type NativeGoalAction = "complete" | "drop" | "pause" | "resume";
+
 /** The host surface the controller needs; `registerLoopGoal` supplies the real one. */
 export interface GoalHost {
-	sendHidden(text: string): void;
 	sendVisible(text: string): void;
 	/** Visible message that also starts a turn: arming a gate must get work moving. */
 	sendVisibleTurn(text: string): void;
-	/** Make the built-in `goal` tool active so the model can arm goal mode. */
-	armNativeGoalTool(): Promise<boolean>;
+	/** Put omp's own goal mode on this objective; false when it could not be armed or requested. */
+	armNativeGoal(objective: string, tokenBudget?: number): Promise<boolean>;
+	/** Move omp's goal mode along with the gate. A no-op when no native goal is running. */
+	endNativeGoal(action: NativeGoalAction): void;
 	persist(record: GoalRecord): void;
 	log(record: {
 		kind: "goal-gate" | "goal-impossible" | "judge-error";
@@ -171,16 +175,9 @@ export class GoalController {
 		this.gateDisabled = false;
 		this.host.persist(goal);
 		this.host.updateStatus();
-		// omp's goal tool ships inactive; without activating it, the hidden instruction below is
-		// noise the model cannot act on (it reports "there is no goal tool").
 		let nativeGoal = false;
 		if (this.cfg.goal.useNativeGoal && !(previous && previous.status === "active" && !replaced)) {
-			nativeGoal = await this.host.armNativeGoalTool();
-			if (nativeGoal) {
-				const objective = buildObjective(goal.condition);
-				const budgetClause = opts.budget ? ` and \`token_budget: ${Math.round(opts.budget)}\`` : "";
-				this.host.sendHidden(fill(GOAL_ARM_INSTRUCTION, { budgetClause, objective }));
-			}
+			nativeGoal = await this.host.armNativeGoal(buildObjective(goal.condition), opts.budget ? Math.round(opts.budget) : undefined);
 		}
 		return { ok: true, goal, replaced, nativeGoal };
 	}
@@ -220,7 +217,7 @@ export class GoalController {
 		this.record = { ...this.record, status: "met", lastReason, updatedAt: this.now() };
 		this.host.persist(this.record);
 		this.host.updateStatus();
-		if (!wasMet && this.cfg.goal.useNativeGoal) this.host.sendHidden(GOAL_COMPLETE_INSTRUCTION);
+		if (!wasMet) this.host.endNativeGoal("complete");
 	}
 
 	/**
@@ -284,7 +281,7 @@ export class GoalController {
 				iteration: goal.iterations,
 			});
 			this.host.sendVisible(`Goal met: ${goal.condition}`);
-			if (this.cfg.goal.useNativeGoal) this.host.sendHidden(GOAL_COMPLETE_INSTRUCTION);
+			this.host.endNativeGoal("complete");
 			return undefined;
 		}
 

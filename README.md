@@ -144,14 +144,21 @@ as "the model gave up".
 
 ## Native goal mode
 
-OMP's built-in `goal` tool ships **inactive**, and extensions cannot call tools. Arming therefore
-takes two steps: activate the tool with `setActiveTools`, then instruct the model to call
-`goal({op:"create"})` with an objective in OMP's `/guided-goal` structure so the built-in
-continuation audit applies.
+The gate arms OMP's own goal mode alongside itself, with an objective in OMP's `/guided-goal`
+structure so the built-in continuation audit applies.
 
-Sending that instruction is not evidence the model acted on it — it can be journaled and never reach
-context. The extension tracks the request and, if no `goal_updated` arrives within a turn, warns
-that it is enforcing the condition alone rather than pretending native goal mode is running.
+In an interactive session the extension drives goal mode directly through `ctx.sessionModes`: it
+enters the mode when a gate is armed, and pauses, resumes or drops it with the gate. Goal mode
+refuses changes while a turn runs, so a change that falls due mid-turn is made as soon as the
+session is idle. When the judge verifies the condition the native goal is dropped, not completed:
+the verdict is the extension's, and you see OMP's own "Goal dropped." after the report.
+
+Where `ctx.sessionModes` does not exist (print, RPC, ACP), the model has to do it: the extension
+activates the `goal` tool, which ships inactive, and asks the model to call `goal({op:"create"})`.
+That request is not evidence the model acted on it. If no `goal_updated` arrives within a turn the
+extension warns that it is enforcing the condition alone, and it never afterwards asks the model to
+complete, pause or drop a native goal that was not reported running — such a request waits for the
+next turn and is answered in place of whatever you typed.
 
 The two are not symmetric. Dropping the native goal yourself (`/goal`) releases the extension's gate
 too. The model dropping it through its own `goal` tool does not: the gate keeps judging, with a
@@ -261,7 +268,9 @@ overrides the path; `OMP_LOOP_GOAL_STATE` overrides the state directory
 - **A stopped run is over.** After `/loop-goal stop` nothing is judged again. A run the model
   ended with `loop_schedule({stop:true})` gets one last scoring pass when that turn finishes.
 - **Reports and command output never start a model turn.** Only work does: the first tick, a
-  wakeup, arming a gate with `/loop-goal goal`, and `/loop-goal resume`.
+  wakeup, arming a gate with `/loop-goal goal`, and `/loop-goal resume`. A message raised while a
+  turn runs is held until the session is idle, because the host would otherwise queue it behind
+  the turn and run another one for it. A command typed mid-turn answers as a notice instead.
 - **Todo ticker** — while a goal, run or loop is active and a todo list is present, each open item
   is judged against the transcript with a debounce: a check mark is a promise the work happened, so
   an item only flips after consecutive agreeing verdicts. The model is then asked, once, to mark it
@@ -276,7 +285,7 @@ injected.
 BUN_BE_BUN=1 omp test/run.ts     # using the omp binary as Bun
 ```
 
-106 tests: config merge/validation, branch projection, prompt sentinels and caps, all documented
+110 tests: config merge/validation, branch projection, prompt sentinels and caps, all documented
 `/loop` parsing examples and cron rounding, cron evaluation, judge parsing/timeout/HTTP/backoff, gate
 transitions (met, not-met, impossible, fail-open, capped), scheduler behaviour (arming, clamping,
 keepalive, restore), the combined run (success, feedback, cap, stall, escalation, wakeups), model-stop

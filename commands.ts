@@ -1,8 +1,8 @@
 // `/loop-goal` command handlers and argument parsing. Returns text the caller renders.
 
 import type { LoopGoalConfig } from "./config.ts";
-import { GOAL_DROP_INSTRUCTION, GOAL_PAUSE_INSTRUCTION, GOAL_RESUME_INSTRUCTION, fill } from "./prompts.ts";
-import type { GoalController } from "./goal.ts";
+import { fill } from "./prompts.ts";
+import type { GoalController, NativeGoalAction } from "./goal.ts";
 import type { LoopScheduler } from "./loop.ts";
 import { parseLoop } from "./loop.ts";
 import { projectTicker, touchedFiles, type BranchEntryLike } from "./state.ts";
@@ -18,7 +18,8 @@ export interface CommandContext {
 	loopGoal: { get(): LoopGoalRecord | undefined; stop(reason: string): void; start(input: string, opts: { autonomous: boolean; maxIterations: number; budget: number | undefined }): { ok: true } | { ok: false; error: string } };
 	sendVisible(text: string): void;
 	sendVisibleTurn(text: string): void;
-	sendHidden(text: string): void;
+	/** Move omp's own goal mode along with the gate; a no-op when none is running. */
+	endNativeGoal(action: NativeGoalAction): void;
 	notify(text: string, level?: "info" | "warning" | "error"): void;
 	updateStatus(): void;
 	branch(): readonly BranchEntryLike[];
@@ -197,7 +198,7 @@ function stopEverything(ctx: CommandContext, reason: string): string {
 	ctx.loopGoal.stop(reason);
 	if (hadGoal) {
 		ctx.goal.clear();
-		if (ctx.cfg.goal.useNativeGoal) ctx.sendHidden(GOAL_DROP_INSTRUCTION);
+		ctx.endNativeGoal("drop");
 	}
 	ctx.updateStatus();
 	return "Stopped: the loop schedule, loop-goal run and stop gate are all cleared.";
@@ -206,7 +207,7 @@ function stopEverything(ctx: CommandContext, reason: string): string {
 function clearGoal(ctx: CommandContext): string {
 	const goal = ctx.goal.clear();
 	if (!goal) return "No goal is set in this session.";
-	if (ctx.cfg.goal.useNativeGoal) ctx.sendHidden(GOAL_DROP_INSTRUCTION);
+	ctx.endNativeGoal("drop");
 	ctx.updateStatus();
 	ctx.sendVisible("Goal cleared.");
 	return "";
@@ -215,7 +216,7 @@ function clearGoal(ctx: CommandContext): string {
 function pauseGoal(ctx: CommandContext): string {
 	const goal = ctx.goal.pause();
 	if (!goal) return "No goal is set in this session.";
-	if (ctx.cfg.goal.useNativeGoal) ctx.sendHidden(GOAL_PAUSE_INSTRUCTION);
+	ctx.endNativeGoal("pause");
 	ctx.updateStatus();
 	return "Goal paused: the stop gate no longer blocks finishing.";
 }
@@ -223,7 +224,7 @@ function pauseGoal(ctx: CommandContext): string {
 function resumeGoal(ctx: CommandContext): string {
 	const goal = ctx.goal.resume();
 	if (!goal) return ctx.goal.goal ? `Goal is ${ctx.goal.goal.status}, not paused.` : "No goal is set in this session.";
-	if (ctx.cfg.goal.useNativeGoal) ctx.sendHidden(GOAL_RESUME_INSTRUCTION);
+	ctx.endNativeGoal("resume");
 	ctx.updateStatus();
 	// Resuming means working again: unlike a status line, this one starts a turn.
 	ctx.sendVisibleTurn("Goal resumed.");

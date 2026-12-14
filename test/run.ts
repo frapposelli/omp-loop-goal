@@ -101,14 +101,18 @@ const scoreAnswer = (p: number): JudgeAnswer => ({ type: "score", score: p, conf
 const verified = (score: number, gate = 0.05) => answers({ [Q.score]: scoreAnswer(score), [Q.gate]: boolAnswer(gate) });
 
 function fakeGoalHost() {
-	const log: { hidden: string[]; visible: string[]; notified: string[] } = { hidden: [], visible: [], notified: [] };
+	/** `native` records what the controller asked of omp's own goal mode, in order. */
+	const log: { native: string[]; visible: string[]; notified: string[] } = { native: [], visible: [], notified: [] };
 	const persisted: Array<Record<string, unknown>> = [];
 	const decisions: unknown[] = [];
 	const host: GoalHost = {
-		sendHidden: (t) => log.hidden.push(t),
 		sendVisible: (t) => log.visible.push(t),
 		sendVisibleTurn: (t) => log.visible.push(t),
-		armNativeGoalTool: async () => true,
+		armNativeGoal: async (objective) => {
+			log.native.push(`arm ${objective.split("\n")[1]}`);
+			return true;
+		},
+		endNativeGoal: (action) => void log.native.push(action),
 		persist: (r) => persisted.push(r as unknown as Record<string, unknown>),
 		log: (r) => decisions.push(r),
 		notify: (t) => log.notified.push(t),
@@ -406,7 +410,7 @@ test("a judge that says satisfied lets the stop through and completes the goal",
 	assert.equal(await pending, undefined);
 	assert.equal(goal.goal?.status, "met");
 	assert.ok(log.visible.some((t) => t.includes("Goal met")));
-	assert.ok(log.hidden.some((t) => t.includes('goal({op:"complete"})')));
+	assert.deepEqual(log.native, ["arm DONE.txt exists", "complete"]);
 	assert.ok(persisted.length >= 1);
 });
 test("a judge that says not satisfied blocks the stop and counts an iteration", async () => {
@@ -548,7 +552,7 @@ test("pause, resume, clear and re-arm transitions", async () => {
 	await goal.activate("y");
 	assert.notEqual(goal.goal?.id, firstId, "a new condition re-arms the goal");
 	assert.equal(goal.clear()?.status, "cleared");
-	assert.ok(log.hidden.length >= 2, "arming sends the native goal instruction");
+	assert.deepEqual(log.native, ["arm x", "arm y"], "a new condition re-arms goal mode; the same one does not");
 });
 test("a paused or cleared gate never blocks a stop", async () => {
 	const gw = fakeGateway();
@@ -843,7 +847,7 @@ test("a combined run starts the gate, fires the first tick, and reports success 
 	assert.equal(h.record?.lastScore, 4);
 	assert.equal(h.goal.goal?.status, "met");
 	assert.ok(h.visible.some((t) => t.includes("Loop goal reached")));
-	assert.ok(h.log.hidden.some((t) => t.includes('goal({op:"complete"})')), "native goal mode is told the goal is complete");
+	assert.equal(h.log.native.at(-1), "complete", "native goal mode is told the goal is complete");
 	assert.equal(h.loops.active.length, 0);
 	assert.equal(await h.goal.onStop({ messages: [] }, verdict), undefined);
 	assert.equal(h.gw.requests.length, 1, "the gate does not ask the judge again");
@@ -1283,7 +1287,7 @@ function commandHarness() {
 		},
 		sendVisible: (t) => sent.push(t),
 		sendVisibleTurn: (t) => sent.push(t),
-		sendHidden: () => {},
+		endNativeGoal: () => {},
 		notify: () => {},
 		updateStatus: () => {},
 		branch: () => [msg("assistant", "did the work")],
@@ -1453,10 +1457,12 @@ test("the status report renders goal, loops and ticker sections", () => {
 
 // ── entry wiring ──────────────────────────────────────────────────────────────────────────
 /** A host just real enough to drive `index.ts`: events, the command, the message log, the journal. */
-function fakeSession(sessionId: string, journal: BranchEntryLike[] = [], gw: GatewayTransport = fakeGateway()) {
+function fakeSession(sessionId: string, journal: BranchEntryLike[] = [], gw: GatewayTransport = fakeGateway(), goalMode?: FakeGoalMode) {
 	const handlers: Record<string, (event: unknown, ctx: unknown) => unknown> = {};
 	const sent: Array<{ content: string; triggerTurn: boolean }> = [];
-	const timers = new Set<object>();
+	const timers = new Set<{ fn: () => void; ms: number }>();
+	/** Whether the fake host reports a turn in progress. */
+	const turn = { running: false };
 	let command: { handler(args: string, ctx: unknown): Promise<void> } | undefined;
 	let active = ["read"];
 	const anySchema: unknown = new Proxy(() => {}, { get: () => anySchema, apply: () => anySchema });
@@ -1477,18 +1483,25 @@ function fakeSession(sessionId: string, journal: BranchEntryLike[] = [], gw: Gat
 		hasUI: false,
 		cwd: "/work",
 		sessionManager: { getBranch: () => journal, getSessionId: () => sessionId },
-		setTimeout: () => {
-			const handle = {};
+		isIdle: () => !turn.running,
+		sessionModes: goalMode,
+		setTimeout: (fn: () => void, ms: number) => {
+			const handle = { fn, ms };
 			timers.add(handle);
 			return handle;
 		},
-		clearTimer: (handle: object) => void timers.delete(handle),
+		clearTimer: (handle: { fn: () => void; ms: number }) => void timers.delete(handle),
 	};
 	registerLoopGoal(pi as never, gw);
 	return {
 		sent,
 		journal,
 		timers,
+		turn,
+		/** Run the extension's idle checks that are due (its short poll timers), not the loop wakeups. */
+		poll: () => {
+			for (const timer of [...timers]) if (timer.ms < 1000) timer.fn();
+		},
 		start: () => handlers.session_start({}, ctx),
 		emit: (name: string, event: unknown) => handlers[name](event, ctx),
 		goal: () => projectGoal(journal),
@@ -1500,6 +1513,102 @@ function fakeSession(sessionId: string, journal: BranchEntryLike[] = [], gw: Gat
 	};
 }
 
+/** omp's `ctx.sessionModes`, goal part: refuses while a turn runs, as the host does. */
+interface FakeGoalMode {
+	calls: string[];
+	getState(): { goal: "inactive" | "active" | "paused" };
+	set(request: { mode: string; action: string; objective?: string }): Promise<{ ok: true } | { ok: false; code: string; message: string }>;
+}
+
+function fakeGoalMode(isBusy: () => boolean): FakeGoalMode {
+	let goal: "inactive" | "active" | "paused" = "inactive";
+	const calls: string[] = [];
+	return {
+		calls,
+		getState: () => ({ goal }),
+		set: async (request) => {
+			if (isBusy()) {
+				calls.push(`${request.action} (busy)`);
+				return { ok: false, code: "busy", message: "a turn is running" };
+			}
+			calls.push(request.action);
+			goal = request.action === "drop" ? "inactive" : request.action === "pause" ? "paused" : "active";
+			return { ok: true };
+		},
+	};
+}
+
+test("a message raised while a turn runs waits for the session to go idle, and starts no turn", async () => {
+	const s = fakeSession("wire-idle");
+	await s.start();
+	await s.cmd("loop 5m ping");
+	s.turn.running = true;
+	await s.cmd("loop stop");
+	assert.equal(s.sent.some((m) => m.content.startsWith("Loop stopped")), false, "posted mid-turn, the host queues it and runs a turn for it");
+	s.poll();
+	assert.equal(s.sent.some((m) => m.content.startsWith("Loop stopped")), false, "still busy");
+	s.turn.running = false;
+	s.poll();
+	const shown = s.sent.filter((m) => m.content.startsWith("Loop stopped"));
+	assert.deepEqual(shown.map((m) => m.triggerTurn), [false]);
+	await s.shutdown();
+});
+test("goal mode is driven directly where the host allows it: entered on arming, dropped once the gate is met", async () => {
+	const gw = fakeGateway();
+	const busy = { running: false };
+	const mode = fakeGoalMode(() => busy.running);
+	const s = fakeSession("wire-native-direct", [], gw, mode);
+	await s.start();
+	await s.cmd("goal DONE.txt exists");
+	assert.deepEqual(mode.calls, ["enter"]);
+
+	// The stop hook runs inside the turn, where goal mode refuses changes.
+	busy.running = s.turn.running = true;
+	const stopping = s.stop();
+	await flush();
+	gw.respond(answers({ [Q.gate]: boolAnswer(0.97) }));
+	assert.equal(await stopping, undefined);
+	assert.deepEqual(mode.calls, ["enter"], "nothing is asked of goal mode mid-turn");
+	busy.running = s.turn.running = false;
+	await s.agentEnd();
+	s.poll();
+	await flush();
+	assert.deepEqual(mode.calls, ["enter", "drop"]);
+	assert.equal(s.sent.some((m) => /goal\(\{op:/.test(m.content) || /Call the `goal` tool/.test(m.content)), false, "the model is never asked to run goal mode");
+	await s.shutdown();
+});
+test("with no native goal running, nothing asks the model to complete or drop one", async () => {
+	const gw = fakeGateway();
+	const s = fakeSession("wire-native-absent", [], gw);
+	await s.start();
+	await s.cmd("goal DONE.txt exists");
+	// The model was asked to arm goal mode and never did: no `goal_updated` arrives.
+	const stopping = s.stop();
+	await flush();
+	gw.respond(answers({ [Q.gate]: boolAnswer(0.97) }));
+	await stopping;
+	await s.agentEnd();
+	assert.equal(s.goal()?.status, "met");
+	assert.equal(s.sent.some((m) => m.content.includes('goal({op:"complete"})')), false, "it would be answered in place of the user's next prompt");
+
+	await s.cmd("goal another condition here");
+	await s.cmd("clear");
+	assert.equal(s.sent.some((m) => m.content.includes('goal({op:"drop"})')), false);
+	await s.shutdown();
+});
+test("without direct control, a native goal the host reported is completed by instruction", async () => {
+	const gw = fakeGateway();
+	const s = fakeSession("wire-native-instructed", [], gw);
+	await s.start();
+	await s.cmd("goal DONE.txt exists");
+	await s.emit("goal_updated", { goal: { status: "active", objective: "x" } });
+	const stopping = s.stop();
+	await flush();
+	gw.respond(answers({ [Q.gate]: boolAnswer(0.97) }));
+	await stopping;
+	assert.equal(s.sent.filter((m) => m.content.includes('goal({op:"complete"})')).length, 1);
+	await s.shutdown();
+});
 test("command output is shown without starting a model turn; only work does", async () => {
 	const s = fakeSession("wire-status");
 	await s.start();
@@ -1538,6 +1647,7 @@ test("a final report reaches the transcript exactly once, whichever path ends th
 	await stopped.cmd("stop");
 	assert.equal(reports(stopped), 1);
 	await stopped.agentEnd();
+	stopped.poll();
 	assert.equal(reports(stopped), 1);
 	await stopped.shutdown();
 
@@ -1553,13 +1663,17 @@ test("a final report reaches the transcript exactly once, whichever path ends th
 	assert.equal(finished.run()?.phase, "succeeded");
 	assert.equal(reports(finished), 0, "nothing visible is sent from inside the stop hook");
 	await finished.agentEnd();
+	assert.equal(reports(finished), 0, "nor while the host is still settling the turn");
+	finished.poll();
 	await finished.agentEnd();
+	finished.poll();
 	assert.equal(reports(finished), 1);
 	await finished.shutdown();
 
 	const later = fakeSession("wire-report-verified", finished.journal);
 	await later.start();
 	await later.agentEnd();
+	later.poll();
 	assert.equal(reports(later), 0, "a delivered report is not replayed by a later session");
 	await later.shutdown();
 });
