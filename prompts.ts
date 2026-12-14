@@ -90,7 +90,13 @@ export function buildObjective(condition: string): string {
 /** Hidden tick prompt when the loop has been running long enough to need a reminder. */
 export const LOOP_TICK_REMINDER = `Loop iteration {{iteration}} — prompt: {{prompt}}
 
-Continue it. Finish the turn with \`loop_schedule\` ({{minDelay}}–{{maxDelay}} seconds), or \`stop: true\` when it is done.`;
+Continue it. {{closing}}`;
+
+/** How a self-paced tick ends: the model arms the next run. */
+export const SELF_PACED_CLOSING = `Finish the turn with \`loop_schedule\` ({{minDelay}}–{{maxDelay}} seconds), or \`stop: true\` when it is done.`;
+
+/** How a fixed-interval tick ends: there is nothing to arm, and \`loop_schedule\` would only fail. */
+export const FIXED_CLOSING = `This loop runs {{cadence}} on its own schedule: the next run is already armed, so do not call \`loop_schedule\`.`;
 
 /** First autonomous tick: preamble + the loop's own prompt. */
 export const AUTONOMOUS_TICK = `{{preamble}}
@@ -101,7 +107,10 @@ export const AUTONOMOUS_TICK = `{{preamble}}
 
 {{prompt}}
 
-End this turn by calling \`loop_schedule\` with the delay until the next run, a one-sentence reason, and this same prompt. Pass \`stop: true\` only when the original task is provably complete or the user said to stop. Pass \`noop: true\` when this run changed nothing.`;
+{{closing}}`;
+
+/** How a self-paced autonomous first tick ends. */
+export const AUTONOMOUS_SELF_PACED_CLOSING = `End this turn by calling \`loop_schedule\` with the delay until the next run and a one-sentence reason. Pass \`stop: true\` only when the original task is provably complete or the user said to stop. Pass \`noop: true\` when this run changed nothing.`;
 
 /** Later autonomous ticks: short reminder, not the whole preamble again. */
 export const AUTONOMOUS_TICK_REMINDER = `# Autonomous loop tick
@@ -110,7 +119,7 @@ You are on a timer; the user is away. Continue the established work (iteration {
 
 Original task: {{prompt}}
 
-End this turn by calling \`loop_schedule\` ({{minDelay}}–{{maxDelay}} seconds) or \`stop: true\` when provably complete.`;
+{{closing}}`;
 
 /** Block reason when a tick ended without scheduling its next wakeup. */
 export const LOOP_CONTINUATION = `This loop is still active, but the turn ended without scheduling the next run. Call \`loop_schedule\` now with the delay ({{minDelay}}–{{maxDelay}} seconds), a one-sentence reason, and the loop prompt, or call it with \`stop: true\` if the loop's work is finished.`;

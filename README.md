@@ -95,7 +95,9 @@ Flags:
 - `--max-iterations N` caps the run's ticks (the first one and every wakeup).
 - `--budget N` is a token budget. The run ends as exhausted once the session has spent N tokens
   since it started, counting input, output and cache writes of every assistant turn; cache reads
-  are not counted. On `/loop-goal goal` there is no run to count for, and the number is passed
+  are not counted. A fresh session's first request carries the whole system prompt as input, so a
+  budget smaller than that (about 20K tokens here) ends the run after its first turn. On
+  `/loop-goal goal` there is no run to count for, and the number is passed
   to native goal mode as its `token_budget` instead.
 - `--autonomous` (or `loop.autonomous` in the config) marks the run as unattended: its first tick
   carries the autonomous preamble and later ticks a one-line reminder of its rule on irreversible
@@ -302,7 +304,7 @@ injected.
 BUN_BE_BUN=1 omp test/run.ts     # using the omp binary as Bun
 ```
 
-115 tests: config merge/validation, branch projection, prompt sentinels and caps, all documented
+117 tests: config merge/validation, branch projection, prompt sentinels and caps, all documented
 `/loop` parsing examples and cron rounding, cron evaluation, judge parsing/timeout/HTTP/backoff, gate
 transitions (met, not-met, impossible, fail-open, capped), scheduler behaviour (arming, clamping,
 keepalive, restore), the combined run (success, feedback, cap, stall, escalation, wakeups), model-stop

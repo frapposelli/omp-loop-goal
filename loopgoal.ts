@@ -133,7 +133,7 @@ export class LoopGoalRun {
 		record.updatedAt = this.now();
 		this.host.persist(record);
 		return this.loops.resolvePrompt(
-			{ prompt: LOOP_GOAL_SENTINEL, ticks: record.iteration, autonomous: record.autonomous },
+			{ prompt: LOOP_GOAL_SENTINEL, ticks: record.iteration, autonomous: record.autonomous, kind: "dynamic", cadence: "self-paced" },
 			{
 				condition: record.condition,
 				iteration: record.iteration,

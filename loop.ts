@@ -5,6 +5,9 @@ import type { LoopGoalConfig } from "./config.ts";
 import {
 	AUTONOMOUS_GOAL_REMINDER,
 	AUTONOMOUS_PREAMBLE,
+	AUTONOMOUS_SELF_PACED_CLOSING,
+	FIXED_CLOSING,
+	SELF_PACED_CLOSING,
 	AUTONOMOUS_TICK,
 	AUTONOMOUS_TICK_REMINDER,
 	LOOP_CONTINUATION,
@@ -361,7 +364,7 @@ export class LoopScheduler {
 	}
 
 	/** Resolve a stored sentinel (or plain prompt) into this tick's text; an autonomous loop gets the unattended framing around it. */
-	resolvePrompt(record: Pick<LoopRecord, "prompt" | "ticks" | "autonomous">, opts: { condition?: string; iteration?: number; maxIterations?: number; lastScore?: number | null; lastReason?: string } = {}): string {
+	resolvePrompt(record: Pick<LoopRecord, "prompt" | "ticks" | "autonomous" | "kind" | "cadence">, opts: { condition?: string; iteration?: number; maxIterations?: number; lastScore?: number | null; lastReason?: string } = {}): string {
 		const minDelay = this.cfg.loop.minDelaySeconds;
 		const maxDelay = this.cfg.loop.maxDelaySeconds;
 		const iteration = opts.iteration ?? record.ticks + 1;
@@ -387,14 +390,17 @@ export class LoopScheduler {
 			});
 			return record.autonomous ? `${AUTONOMOUS_GOAL_REMINDER}\n\n${tick}` : tick;
 		}
+		// Only a self-paced loop is the model's to schedule; on a fixed one the call just fails.
+		const fixed = record.kind === "fixed";
+		const closing = fixed ? fill(FIXED_CLOSING, { cadence: record.cadence }) : fill(SELF_PACED_CLOSING, vars);
 		if (record.autonomous) {
-			if (first) return fill(AUTONOMOUS_TICK, { preamble: AUTONOMOUS_PREAMBLE, prompt: record.prompt });
-			return fill(AUTONOMOUS_TICK_REMINDER, { ...vars, prompt: record.prompt });
+			if (first) return fill(AUTONOMOUS_TICK, { preamble: AUTONOMOUS_PREAMBLE, prompt: record.prompt, closing: fixed ? closing : AUTONOMOUS_SELF_PACED_CLOSING });
+			return fill(AUTONOMOUS_TICK_REMINDER, { ...vars, prompt: record.prompt, closing });
 		}
 		// The first delivery is the prompt itself; only later runs need the wakeup framing, since
 		// a first run has nothing to continue yet.
 		if (first) return record.prompt;
-		return fill(LOOP_TICK_REMINDER, { ...vars, prompt: record.prompt });
+		return fill(LOOP_TICK_REMINDER, { ...vars, prompt: record.prompt, closing });
 	}
 
 	private run(record: LoopRecord): void {

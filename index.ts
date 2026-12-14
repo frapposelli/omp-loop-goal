@@ -11,7 +11,7 @@ import { StdioGateway, defaultGatewayCommand, type GatewayTransport } from "./ga
 import { JudgeClient } from "./judge.ts";
 import { LoopScheduler, type LoopHost } from "./loop.ts";
 import { LoopGoalRun, type LoopGoalHost } from "./loopgoal.ts";
-import { FINAL_REPORT_DELIVERED_ENTRY, FINAL_REPORT_ENTRY, GOAL_ENTRY, LOOP_GOAL_ENTRY, TICKER_ENTRY, projectGoal, projectLoopGoal, projectTicker, projectTodos, readTranscript, tokensSpent, touchedFiles, undeliveredFinalReport, type BranchEntryLike } from "./state.ts";
+import { FINAL_REPORT_DELIVERED_ENTRY, FINAL_REPORT_ENTRY, GOAL_ENTRY, LOOP_GOAL_ENTRY, TICKER_ENTRY, projectGoal, projectLoopGoal, projectTicker, openTodoItems, projectTodos, readTranscript, tokensSpent, touchedFiles, undeliveredFinalReport, type BranchEntryLike } from "./state.ts";
 import { runTicker, tickerCommitPrompt } from "./ticker.ts";
 import { renderChip } from "./ui.ts";
 import type { DecisionRecord, LoopGoalRecord, LoopRecord, TickerRecord } from "./types.ts";
@@ -388,7 +388,9 @@ export function registerLoopGoal(pi: ExtensionAPI, transport: GatewayTransport =
 		const goalRecord = goal.goal;
 		const chip = renderChip({
 			now: Date.now(),
-			...(goalRecord && goalRecord.status !== "cleared" ? { goal: { iterations: goalRecord.iterations, max: goalRecord.maxIterations, status: goalRecord.status } } : {}),
+			...(goalRecord && goalRecord.status !== "cleared"
+				? { goal: { iterations: goalRecord.iterations, max: goalRecord.maxIterations, status: goalRecord.status === "active" && goal.judgeUnavailable ? "judge unavailable" : goalRecord.status } }
+				: {}),
 			...(activeLoop ? { loop: { nextFireAt: activeLoop.nextFireAt, cadence: activeLoop.cadence, ticks: activeLoop.ticks } } : {}),
 			...(loopGoalRecord ? { loopGoal: { iteration: loopGoalRecord.iteration, max: loopGoalRecord.maxIterations, score: loopGoalRecord.lastScore, phase: loopGoalRecord.phase } } : {}),
 		});
@@ -554,6 +556,8 @@ export function registerLoopGoal(pi: ExtensionAPI, transport: GatewayTransport =
 		const phases = projectTodos(branch);
 		if (!phases.length) return;
 		const previous = projectTicker(branch);
+		// Nothing open and nothing on record: a turn with a finished list has no ticker entry to write.
+		if (!openTodoItems(phases).length && !Object.keys(previous?.items ?? {}).length) return;
 		try {
 			const verdict = await runTicker(
 				client,

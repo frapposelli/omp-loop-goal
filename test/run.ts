@@ -448,6 +448,7 @@ test("an unachievable condition stops the gate without another turn", async () =
 	assert.equal(await pending, undefined);
 	assert.equal(goal.goal?.status, "impossible");
 	assert.ok(log.visible.some((t) => t.includes("couldn't be achieved")));
+	assert.equal(log.native.at(-1), "drop", "a gate that gave up takes omp's goal mode down with it");
 });
 test("a judge failure fails open so the user is never trapped", async () => {
 	const gw = fakeGateway();
@@ -541,6 +542,7 @@ test("the attempt cap opens the gate instead of blocking forever", async () => {
 	assert.equal(await goal.onStop({ messages: [] }), undefined);
 	assert.equal(goal.goal?.status, "capped");
 	assert.ok(log.notified.some((t) => t.includes("attempt cap")));
+	assert.equal(log.native.at(-1), "pause", "or goal mode would go on starting turns the gate no longer asks for");
 	assert.equal(gw.requests.length, 0, "a capped gate must not spend judge calls");
 });
 test("pause, resume, clear and re-arm transitions", async () => {
@@ -741,6 +743,24 @@ test("an autonomous loop keeps the user's prompt inside the unattended framing, 
 		assert.match(later, /Original task: maintain the PR and roll back if red/);
 		assert.equal(later.includes("# Autonomous loop check"), false);
 	}
+});
+test("only a self-paced loop is told to call loop_schedule; a fixed one would only get an error back", () => {
+	const { host, fired, timers } = fakeLoopHost();
+	const loops = new LoopScheduler(host, cfgWith({}), () => 0);
+	loops.start(parseLoop("5m check the deploy")!);
+	[...timers.values()].at(-1)!.fn();
+	assert.match(fired[1], /^Loop iteration 2 — prompt: check the deploy/);
+	assert.match(fired[1], /runs every 5 minutes on its own schedule/);
+	assert.equal(/Finish the turn with `loop_schedule`|calling `loop_schedule`/.test(fired[1]), false);
+
+	const fixedAuto = new LoopScheduler(fakeLoopHost().host, cfgWith({}), () => 0);
+	fixedAuto.start(parseLoop("5m check the deploy")!, { autonomous: true });
+	const record = fixedAuto.active[0];
+	for (const iteration of [1, 2]) assert.equal(/calling `loop_schedule`/.test(fixedAuto.resolvePrompt(record, { iteration })), false);
+
+	const paced = new LoopScheduler(fakeLoopHost().host, cfgWith({}), () => 0);
+	paced.start(parseLoop("check the deploy")!);
+	assert.match(paced.resolvePrompt(paced.dynamicLoop()!, { iteration: 2 }), /Finish the turn with `loop_schedule` \(60–3600 seconds\)/);
 });
 test("a fire time further out than one timer can hold is reached in hops, not fired at once", () => {
 	const { host, fired, timers } = fakeLoopHost();
@@ -1826,6 +1846,19 @@ test("the ticker only judges while a goal, run or loop is active", async () => {
 	const body = gw.requests[0].body as { questions: Questions };
 	gw.respond(answers(Object.fromEntries(Object.keys(body.questions).map((k) => [k, boolAnswer(0.1)]))));
 	await ended;
+	await s.shutdown();
+});
+test("a finished todo list costs neither a judge call nor a journal entry per turn", async () => {
+	const done = { type: "message", message: { role: "toolResult", details: { op: "done", phases: [{ name: "Work", tasks: [{ content: "write the parser", status: "completed" }] }] } } } as BranchEntryLike;
+	const gw = fakeGateway();
+	const s = fakeSession("wire-ticker-idle", [done], gw);
+	await s.start();
+	await s.cmd("loop 30m ping");
+	const before = s.journal.length;
+	await s.agentEnd();
+	await s.agentEnd();
+	assert.equal(gw.requests.length, 0);
+	assert.equal(s.journal.length, before);
 	await s.shutdown();
 });
 test("each session persists its own loops; one session's writes never drop another's", async () => {

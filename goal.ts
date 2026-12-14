@@ -252,6 +252,8 @@ export class GoalController {
 			this.host.persist(this.record);
 			this.host.updateStatus();
 			this.host.notify(`loop-goal: attempt cap reached (${goal.iterations}/${goal.maxIterations}); the stop gate is now open.`, "warning");
+			// The gate gave up; omp's goal mode must not go on starting turns for it.
+			this.host.endNativeGoal("pause");
 			return undefined;
 		}
 		// A verdict in hand means a judge answered, whatever the gate's own calls did before.
@@ -333,6 +335,7 @@ export class GoalController {
 						iteration: goal.iterations,
 					});
 					this.host.sendVisible(`Goal couldn't be achieved: ${goal.condition} — the judge reported it unachievable in this session.`);
+					this.host.endNativeGoal("drop");
 					return undefined;
 				}
 			} catch {
@@ -384,7 +387,8 @@ export class GoalController {
 		this.host.log({ kind: "judge-error", goalId: goal.id, judgeModel: this.cfg.judge.model.join(","), verdict: "error", reason: message, latencyMs: 0, iteration: goal.iterations });
 		if (disable) {
 			this.gateDisabled = true;
-			this.host.notify(`loop-goal: the judge is unavailable (${message}). The stop gate is disabled for this session; set judge.model in ~/.config/omp-loop-goal/config.json.`, "warning");
+			this.host.updateStatus();
+			this.host.notify(`loop-goal: the judge is unavailable (${message}). The stop gate is disabled for this session; check the judge settings (/loop-goal config) and arm the goal again.`, "warning");
 			return undefined;
 		}
 		if (this.cfg.goal.failOpenOnJudgeError) {
