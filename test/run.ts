@@ -853,7 +853,7 @@ function loopGoalHarness(over: unknown = {}) {
 	const escalations: string[] = [];
 	let record: LoopGoalRecord | undefined;
 	/** Tool traffic the fake transcript reports; a test bumps it to simulate a turn that did work. */
-	const work = { activity: 0, tokens: 0 };
+	const work = { activity: 0, tokens: 0, canWake: true };
 	const runHost: LoopGoalHost = {
 		sendVisible: (t) => visible.push(t),
 		report: (t) => visible.push(t),
@@ -871,6 +871,7 @@ function loopGoalHarness(over: unknown = {}) {
 			return true;
 		},
 		restoreModel: () => void escalations.push("restore"),
+		canWake: () => work.canWake,
 		tokensSpent: () => work.tokens,
 		stateFor: (r) => ({ messages: [{ role: "assistant", content: `working on ${r.condition}` }, { role: "toolResult", toolName: "bash", content: [{ type: "text", text: "1 fail" }] }], facts: "no files", activity: work.activity }),
 	};
@@ -1083,6 +1084,15 @@ test("a wakeup that falls due while a turn is running waits for the session inst
 	[...h.timers.values()].at(-1)!.fn();
 	assert.equal(h.fired.length, 2);
 	assert.equal(h.record?.iteration, 2);
+});
+test("where no wakeup can fire, a scheduled wait is refused and the model is told why", async () => {
+	const h = loopGoalHarness();
+	h.work.canWake = false;
+	await h.run.start({ condition: "the deploy is live", autonomous: false, maxIterations: 5 });
+	h.loops.schedule({ delaySeconds: 90, reason: "waiting for the deploy" });
+	const decision = await stopTurn(h, 0.25);
+	assert.equal(decision?.decision, "block", "print mode exits with the turn: letting the wait through would end the run unverified");
+	assert.match(decision?.reason ?? "", /the wakeup you scheduled will not start a turn: do not wait/);
 });
 test("a wait does not outlast the run's limits or stand in for a verdict", async () => {
 	const capped = loopGoalHarness();
@@ -1603,6 +1613,8 @@ test("the status report renders goal, loops and ticker sections", () => {
 function fakeSession(sessionId: string, journal: BranchEntryLike[] = [], gw: GatewayTransport = fakeGateway(), goalMode?: FakeGoalMode) {
 	const handlers: Record<string, (event: unknown, ctx: unknown) => unknown> = {};
 	const sent: Array<{ content: string; triggerTurn: boolean }> = [];
+	/** Text the extension submitted as the prompt's own input. */
+	const prompts: string[] = [];
 	const timers = new Set<{ fn: () => void; ms: number }>();
 	/** Whether the fake host reports a turn in progress. */
 	const turn = { running: false };
@@ -1617,6 +1629,7 @@ function fakeSession(sessionId: string, journal: BranchEntryLike[] = [], gw: Gat
 		registerMessageRenderer: () => {},
 		zod: anySchema,
 		sendMessage: (m: { content: string }, o: { triggerTurn: boolean }) => void sent.push({ content: m.content, triggerTurn: o.triggerTurn }),
+		sendUserMessage: (content: string) => void prompts.push(content),
 		appendEntry: (customType: string, data: unknown) => void journal.push({ type: "custom", customType, data: structuredClone(data) }),
 		getActiveTools: () => active,
 		setActiveTools: async (tools: string[]) => void (active = tools),
@@ -1625,9 +1638,11 @@ function fakeSession(sessionId: string, journal: BranchEntryLike[] = [], gw: Gat
 	const ctx = {
 		agent: { kind: "main" },
 		hasUI: false,
+		ui: { supportsEditor: false, notify: () => {}, setStatus: () => {} },
 		cwd: "/work",
 		sessionManager: { getBranch: () => journal, getSessionId: () => sessionId },
 		isIdle: () => !turn.running,
+		mode: "tui",
 		sessionModes: goalMode,
 		setTimeout: (fn: () => void, ms: number) => {
 			const handle = { fn, ms };
@@ -1642,6 +1657,14 @@ function fakeSession(sessionId: string, journal: BranchEntryLike[] = [], gw: Gat
 		journal,
 		timers,
 		turn,
+		/** Switch the fake host to another run mode (`print`, `rpc`). */
+		as: (mode: string) => void (ctx.mode = mode),
+		/** An ACP client as the host presents it: RPC mode, a UI, no composer. */
+		asAcp: () => {
+			ctx.mode = "rpc";
+			ctx.hasUI = true;
+		},
+		prompts,
 		/** Run the extension's idle checks that are due (its short poll timers), not the loop wakeups. */
 		poll: () => {
 			for (const timer of [...timers]) if (timer.ms < 1000) timer.fn();
@@ -1684,6 +1707,62 @@ function fakeGoalMode(isBusy: () => boolean): FakeGoalMode {
 	};
 }
 
+test("print mode has no transcript view: a command answers on stdout, reports go to stderr, nothing waits for idle", async () => {
+	const gw = fakeGateway();
+	const s = fakeSession("wire-print", [], gw);
+	s.as("print");
+	const out: string[] = [];
+	const err: string[] = [];
+	const stdout = process.stdout.write;
+	const stderr = process.stderr.write;
+	process.stdout.write = ((chunk: string) => (out.push(chunk), true)) as typeof process.stdout.write;
+	process.stderr.write = ((chunk: string) => (err.push(chunk), true)) as typeof process.stderr.write;
+	try {
+		await s.start();
+		await s.cmd("status");
+		await s.cmd("goal DONE.txt exists");
+		// The stop hook runs inside the one turn; the process exits right after it.
+		s.turn.running = true;
+		const stopping = s.stop();
+		await flush();
+		gw.respond(answers({ [Q.gate]: boolAnswer(0.97) }));
+		await stopping;
+	} finally {
+		process.stdout.write = stdout;
+		process.stderr.write = stderr;
+	}
+	assert.match(out.join(""), /^loop-goal · judge @judge/);
+	assert.match(err.join(""), /Goal met: DONE\.txt exists/);
+	assert.equal(s.sent.some((m) => m.content.startsWith("loop-goal ·") || m.content.startsWith("Goal met")), false, "a transcript message would never be seen");
+	await s.shutdown();
+});
+test("on an ACP client work starts inside the prompt that asked for it, and a scheduled wait is refused", async () => {
+	const gw = fakeGateway();
+	const s = fakeSession("wire-acp", [], gw);
+	s.asAcp();
+	await s.start();
+	await s.cmd("goal DONE.txt exists");
+	assert.equal(s.prompts.length, 1, "sent as the prompt's own input: a turn the extension starts itself runs after the client was already answered");
+	assert.match(s.prompts[0], /^Goal set: DONE\.txt exists/);
+	assert.equal(s.sent.some((m) => m.triggerTurn), false);
+
+	await s.cmd("new the deploy is live");
+	assert.match(s.prompts[1], /<stop_condition>\nthe deploy is live\n<\/stop_condition>/);
+	s.turn.running = true;
+	await s.tool({ delaySeconds: 90, reason: "waiting for the deploy" });
+	const stopping = s.stop();
+	await flush();
+	gw.respond(verified(0.25));
+	const decision = (await stopping) as { decision?: string; reason?: string } | undefined;
+	assert.equal(decision?.decision, "block", "the client would have to prompt again for the wakeup to run");
+	assert.match(decision?.reason ?? "", /will not start a turn: do not wait/);
+
+	// A wakeup is not a command: it has no prompt to join, and is left for the host to hold.
+	s.turn.running = false;
+	[...s.timers].find((t) => t.ms >= 1000)!.fn();
+	assert.equal(s.prompts.length, 2);
+	await s.shutdown();
+});
 test("a message raised while a turn runs waits for the session to go idle, and starts no turn", async () => {
 	const s = fakeSession("wire-idle");
 	await s.start();

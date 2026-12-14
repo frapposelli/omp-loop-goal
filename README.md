@@ -297,6 +297,22 @@ started on when it ends.
   an item only flips after consecutive agreeing verdicts. The model is then asked, once, to mark it
   with `todo`'s `done` op, unless you told it to leave the list alone or to tick items yourself.
 
+## Outside the interactive TUI
+
+| Host | Where the extension's text goes | Scheduled waits |
+|---|---|---|
+| Interactive TUI | transcript and notices | honoured |
+| `--mode rpc` | transcript messages and `notify` requests | honoured |
+| Print (`omp -p`) | a command's answer on stdout; reports, warnings and the acknowledgement of a command that started a turn on stderr | refused |
+| ACP | not shown: the host forwards neither extension messages nor notices to the client | refused |
+
+Print mode exits when its one turn ends, and an ACP client runs the agent only inside a prompt it
+sent, so neither can be woken by a timer. There the gate refuses a scheduled wait and tells the
+model to keep working, which keeps the whole run inside the one turn; `/loop-goal loop` schedules
+never fire again in print mode and wait for the client's next prompt under ACP. On an ACP client
+the work a command starts is submitted as that prompt's own input, so the client sees it and gets
+its answer when the work is done.
+
 ## Tests
 
 No network, no live OMP. The judge transport and the host `pi` object are the only seams, both
@@ -306,7 +322,7 @@ injected.
 BUN_BE_BUN=1 omp test/run.ts     # using the omp binary as Bun
 ```
 
-119 tests: config merge/validation, branch projection, prompt sentinels and caps, all documented
+122 tests: config merge/validation, branch projection, prompt sentinels and caps, all documented
 `/loop` parsing examples and cron rounding, cron evaluation, judge parsing/timeout/HTTP/backoff, gate
 transitions (met, not-met, impossible, fail-open, capped), scheduler behaviour (arming, clamping,
 keepalive, restore), the combined run (success, feedback, cap, stall, escalation, wakeups), model-stop

@@ -29,6 +29,8 @@ export interface LoopGoalHost {
 	escalate(tier: string): Promise<boolean>;
 	/** Put back the model the session was on before the run escalated. A no-op when it never did. */
 	restoreModel(): void;
+	/** False where a scheduled wakeup cannot start a turn: print mode exits when its one turn ends, and an ACP client runs the agent only inside its own prompts. */
+	canWake(): boolean;
 	/** Tokens the session has spent so far (input, output and cache writes). */
 	tokensSpent(): number;
 	/** Judge state for the current turn; `activity` counts the transcript's tool traffic. */
@@ -276,7 +278,9 @@ export class LoopGoalRun {
 		}
 		// Leave the model's wakeup armed and tell the gate this turn ended in a wait. Otherwise arm
 		// the default one.
-		if (wakeup) return { verdict: { ...verdict, wait: { until: wakeup.at, reason: wakeup.reason } } };
+		if (wakeup && this.host.canWake()) return { verdict: { ...verdict, wait: { until: wakeup.at, reason: wakeup.reason } } };
+		// A wait nothing will end is not a wait: the gate has to refuse it, and say why.
+		if (wakeup) return { verdict: { ...verdict, detail: `${verdict.detail}. This session cannot wake itself, so the wakeup you scheduled will not start a turn: do not wait` } };
 		this.scheduleNext(reason);
 		return { verdict };
 	}

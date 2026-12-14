@@ -115,6 +115,8 @@ export function registerLoopGoal(pi: ExtensionAPI, transport: GatewayTransport =
 	/** omp's goal mode as last reported by `goal_updated`, for sessions without `ctx.sessionModes`. */
 	let nativeGoal: "inactive" | "active" | "paused" = "inactive";
 	let flushArmed = false;
+	/** True while the `/loop-goal` command handler runs, that is, inside the prompt that carried it. */
+	let inCommand = false;
 	/** The model the session was on when a run first escalated, to put back when that run ends. */
 	let modelBeforeEscalation: ReturnType<ExtensionContext["models"]["current"]>;
 	/**
@@ -178,7 +180,7 @@ export function registerLoopGoal(pi: ExtensionAPI, transport: GatewayTransport =
 			});
 		},
 		notify: (text, level) => {
-			if (lastActive?.hasUI) lastActive.ui.notify(text, level ?? "info");
+			notify(text, level);
 		},
 		updateStatus: () => updateStatus(),
 	};
@@ -187,7 +189,7 @@ export function registerLoopGoal(pi: ExtensionAPI, transport: GatewayTransport =
 		fire: (prompt) => fireTick(prompt),
 		sendVisible: (text) => sendVisible(text),
 		notify: (text, level) => {
-			if (lastActive?.hasUI) lastActive.ui.notify(text, level ?? "info");
+			notify(text, level);
 		},
 		updateStatus: () => updateStatus(),
 		persist: () => persistLoops(),
@@ -227,7 +229,7 @@ export function registerLoopGoal(pi: ExtensionAPI, transport: GatewayTransport =
 			flushWhenIdle();
 		},
 		notify: (text, level) => {
-			if (lastActive?.hasUI) lastActive.ui.notify(text, level ?? "info");
+			notify(text, level);
 		},
 		updateStatus: () => updateStatus(),
 		persist: (record) => {
@@ -236,7 +238,7 @@ export function registerLoopGoal(pi: ExtensionAPI, transport: GatewayTransport =
 		},
 		scheduleTick: (delaySeconds, reason, prompt) => {
 			const result = loops.schedule({ delaySeconds, reason, prompt, fallback: true });
-			if (!result.ok && lastActive?.hasUI) lastActive.ui.notify(`loop-goal: ${result.text}`, "warning");
+			if (!result.ok) notify(`loop-goal: ${result.text}`, "warning");
 			return result.ok;
 		},
 		stopLoops: (reason) => loops.stopAll(reason),
@@ -254,11 +256,12 @@ export function registerLoopGoal(pi: ExtensionAPI, transport: GatewayTransport =
 			if (!model) return;
 			void Promise.resolve(pi.setModel(model)).then(
 				(ok) => {
-					if (!ok && lastActive?.hasUI) lastActive.ui.notify("loop-goal: could not switch back to the model in use before the run escalated.", "warning");
+					if (!ok) notify("loop-goal: could not switch back to the model in use before the run escalated.", "warning");
 				},
 				(err: unknown) => pi.logger?.debug?.(`loop-goal: restoring the model: ${(err as Error)?.message}`),
 			);
 		},
+		canWake: () => !printing() && !promptBound(),
 		tokensSpent: () => tokensSpent(branchNow()),
 		stateFor: (record) => {
 			const branch = branchNow();
@@ -287,12 +290,52 @@ export function registerLoopGoal(pi: ExtensionAPI, transport: GatewayTransport =
 		flushWhenIdle();
 	}
 
+	/** Print mode: one prompt, then the process exits. No transcript view, no UI, no later. */
+	function printing(): boolean {
+		return lastActive?.mode === "print";
+	}
+
+	/**
+	 * An ACP client: the agent only runs inside a prompt the client sent. A turn the extension
+	 * starts on its own is held back until the next prompt, and one it starts from a command runs
+	 * after that command's prompt has already been answered, where the client shows none of it.
+	 * ACP reports itself as RPC; what tells it apart is a UI with no composer.
+	 */
+	function promptBound(): boolean {
+		const ctx = lastActive;
+		return ctx?.mode === "rpc" && ctx.hasUI && ctx.ui.supportsEditor === false;
+	}
+
+	/**
+	 * Start a turn with `text`. From a command on a prompt-bound host it goes in as the prompt's
+	 * own input, so the work runs, and is shown, inside the prompt that asked for it.
+	 */
+	function startTurn(text: string, customType: string, display: boolean): void {
+		if (inCommand && promptBound()) pi.sendUserMessage(text, { attribution: "agent" });
+		else pi.sendMessage({ customType, content: text, display }, { deliverAs: "nextTurn", triggerTurn: true });
+	}
+
+	/** A notice for whoever is watching: the host's UI, or stderr where print mode has none. */
+	function notify(text: string, level: "info" | "warning" | "error" = "info"): void {
+		if (lastActive?.hasUI) lastActive.ui.notify(text, level);
+		else if (printing()) process.stderr.write(`${text}\n`);
+	}
+
 	function isIdle(): boolean {
 		return !stopping && lastActive?.isIdle() === true;
 	}
 
 	/** Deliver what waits for an idle session, now if it is idle, else on the next check. */
 	function flushWhenIdle(): void {
+		// Print mode never reaches a later idle moment, and stdout is the model's answer: what the
+		// extension has to say goes to stderr as it happens.
+		if (printing()) {
+			for (const message of outbox.splice(0)) {
+				process.stderr.write(`${message.text}\n`);
+				if (message.reportId) pi.appendEntry(FINAL_REPORT_DELIVERED_ENTRY, { ref: message.reportId, ts: Date.now() });
+			}
+			return;
+		}
 		if (isIdle()) {
 			for (const message of outbox.splice(0)) {
 				pi.sendMessage({ customType: REPORT_TYPE, content: message.text, display: true }, { deliverAs: "followUp", triggerTurn: false });
@@ -360,7 +403,7 @@ export function registerLoopGoal(pi: ExtensionAPI, transport: GatewayTransport =
 	/** Visible text that starts a turn when the session is idle. */
 	function sendVisibleTurn(text: string): void {
 		if (!text) return;
-		pi.sendMessage({ customType: REPORT_TYPE, content: text, display: true }, { deliverAs: "nextTurn", triggerTurn: true });
+		startTurn(text, REPORT_TYPE, true);
 	}
 
 	function sendHidden(text: string): void {
@@ -371,7 +414,7 @@ export function registerLoopGoal(pi: ExtensionAPI, transport: GatewayTransport =
 	/** A tick: hidden prompt that starts (or continues) the run. */
 	function fireTick(text: string): void {
 		try {
-			pi.sendMessage({ customType: `${REPORT_TYPE}.tick`, content: text, display: false }, { deliverAs: "nextTurn", triggerTurn: true });
+			startTurn(text, `${REPORT_TYPE}.tick`, false);
 		} catch (err) {
 			pi.logger?.error?.(`loop-goal tick: ${(err as Error)?.message}`);
 		}
@@ -436,7 +479,7 @@ export function registerLoopGoal(pi: ExtensionAPI, transport: GatewayTransport =
 			sendVisibleTurn: (text) => sendVisibleTurn(text),
 			endNativeGoal: (action) => endNativeGoal(action),
 			notify: (text, level) => {
-				if (lastActive?.hasUI) lastActive.ui.notify(text, level ?? "info");
+				notify(text, level);
 			},
 			updateStatus: () => updateStatus(),
 			branch: () => branchNow(),
@@ -464,8 +507,8 @@ export function registerLoopGoal(pi: ExtensionAPI, transport: GatewayTransport =
 			pruneLoops(loaded.stateDir, cfg.loop.expiryDays * 86_400_000);
 			const restored = loops.restore(readLoops(loopsFile(loaded.stateDir, sessionId)));
 			run.reconcile();
-			if (restored.firedLate && ctx.hasUI) ctx.ui.notify(`loop-goal: ${restored.firedLate} loop(s) missed their fire time and were run once.`, "info");
-			for (const warning of loaded.warnings) if (ctx.hasUI) ctx.ui.notify(`loop-goal config: ${warning}`, "warning");
+			if (restored.firedLate) notify(`loop-goal: ${restored.firedLate} loop(s) missed their fire time and were run once.`, "info");
+			for (const warning of loaded.warnings) notify(`loop-goal config: ${warning}`, "warning");
 			updateStatus();
 		} catch (err) {
 			pi.logger?.error?.(`loop-goal session_start: ${(err as Error)?.message}`);
@@ -519,7 +562,7 @@ export function registerLoopGoal(pi: ExtensionAPI, transport: GatewayTransport =
 		if (!awaitGoalConfirm) return;
 		awaitGoalConfirm = false;
 		if (!goal.goal || ctx.agent?.kind !== "main") return;
-		if (ctx.hasUI) ctx.ui.notify("loop-goal: omp did not report an active native goal; the judge stop gate is enforcing the condition on its own.", "warning");
+		notify("loop-goal: omp did not report an active native goal; the judge stop gate is enforcing the condition on its own.", "warning");
 	}
 
 	pi.on("session_shutdown", async () => {
@@ -546,7 +589,7 @@ export function registerLoopGoal(pi: ExtensionAPI, transport: GatewayTransport =
 			const own = goal.goal;
 			if (!payload.goal && own && own.status === "active" && modelGoalCall) {
 				// The worker dropped the native goal itself. Only the user may release the gate.
-				if (ctx.hasUI) ctx.ui.notify("loop-goal: the model dropped the native goal; the stop gate still enforces the condition. Use /loop-goal stop to release it.", "warning");
+				notify("loop-goal: the model dropped the native goal; the stop gate still enforces the condition. Use /loop-goal stop to release it.", "warning");
 			} else if (!payload.goal && own && own.status === "active") {
 				// The user dropped the native goal: release our gate so it cannot trap the session.
 				goal.clear();
@@ -607,15 +650,22 @@ export function registerLoopGoal(pi: ExtensionAPI, transport: GatewayTransport =
 		handler: async (args, ctx) => {
 			lastActive = ctx;
 			timerCtx = ctx;
+			inCommand = true;
 			try {
 				const text = await handleLoopGoalCommand(typeof args === "string" ? args : "", commandContext());
+				if (printing() && loops.active.length) notify("loop-goal: print mode exits when this turn ends, so scheduled runs will not fire. Resume the session interactively to keep the loop going.", "warning");
 				if (!text) return;
-				// A command's answer is feedback for whoever typed it, wanted now. With a turn running
-				// it cannot enter the transcript without waiting, so it is shown as a notice instead.
-				if (isIdle() || !ctx.hasUI) sendVisible(text);
+				// A command's answer is feedback for whoever typed it, wanted now. In print mode it
+				// is the output (stderr when the command started a turn, whose answer owns stdout).
+				// With a turn running it cannot enter the transcript without waiting, so it is shown
+				// as a notice instead.
+				if (printing()) (ctx.isIdle() ? process.stdout : process.stderr).write(`${text}\n`);
+				else if (isIdle() || !ctx.hasUI) sendVisible(text);
 				else ctx.ui.notify(text, "info");
 			} catch (err) {
-				if (ctx.hasUI) ctx.ui.notify(`loop-goal: ${(err as Error)?.message ?? err}`, "error");
+				notify(`loop-goal: ${(err as Error)?.message ?? err}`, "error");
+			} finally {
+				inCommand = false;
 			}
 		},
 	});
