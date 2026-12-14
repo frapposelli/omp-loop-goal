@@ -4,7 +4,7 @@
 import type { LoopGoalConfig } from "./config.ts";
 import type { JudgeClient } from "./judge.ts";
 import { TICKER_QUESTION, fill } from "./prompts.ts";
-import { contentText, openTodoItems, type TodoPhase } from "./state.ts";
+import { judgeMessage, openTodoItems, type MessageLike, type TodoPhase } from "./state.ts";
 import { fitText, redact } from "./textutil.ts";
 import type { JudgeAnswer, JudgeState, Questions, TickerItem, TickerRecord } from "./types.ts";
 
@@ -18,7 +18,7 @@ export interface TickerHost {
 }
 
 export interface TickerOptions {
-	messages: ReadonlyArray<{ role?: string; content?: unknown }>;
+	messages: ReadonlyArray<MessageLike>;
 	phases: readonly TodoPhase[];
 	/** Repo evidence the ticker can point the model at (files touched, command output). */
 	facts?: string;
@@ -107,11 +107,8 @@ function hashKey(key: string): string {
 function buildMessages(messages: TickerOptions["messages"], maxMessages: number): JudgeState["recent_messages"] {
 	const picked: JudgeState["recent_messages"] = [];
 	for (let i = messages.length - 1; i >= 0 && picked.length < maxMessages; i--) {
-		const message = messages[i];
-		if (message?.role !== "user" && message?.role !== "assistant") continue;
-		const text = contentText(message.content).text;
-		if (!text) continue;
-		picked.unshift({ role: message.role, content: fitText(redact(text), 4000) });
+		const rendered = judgeMessage(messages[i]);
+		if (rendered) picked.unshift({ role: rendered.role, content: fitText(redact(rendered.content), 4000) });
 	}
 	return picked;
 }

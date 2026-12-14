@@ -216,7 +216,9 @@ function resumeGoal(ctx: CommandContext): string {
 	if (!goal) return ctx.goal.goal ? `Goal is ${ctx.goal.goal.status}, not paused.` : "No goal is set in this session.";
 	if (ctx.cfg.goal.useNativeGoal) ctx.sendHidden(GOAL_RESUME_INSTRUCTION);
 	ctx.updateStatus();
-	return "Goal resumed.";
+	// Resuming means working again: unlike a status line, this one starts a turn.
+	ctx.sendVisibleTurn("Goal resumed.");
+	return "";
 }
 
 /** `/loop [interval] <prompt>` — Claude's loop, independent of any stop gate. */

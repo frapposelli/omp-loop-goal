@@ -194,6 +194,7 @@ export function registerLoopGoal(pi: ExtensionAPI): void {
 			const transcript = readTranscript(branch);
 			return {
 				messages: transcript.messages,
+				activity: transcript.toolCount,
 				facts: `Goal: ${record.condition}\nOpen todos:\n${projectTodos(branch)
 					.map((p) => `- ${p.name}: ${p.tasks.map((t) => `[${t.status}] ${t.content}`).join("; ")}`)
 					.join("\n")}\nFiles touched: ${touchedFiles(branch).slice(-15).join(", ") || "none recorded"}`,
@@ -204,9 +205,10 @@ export function registerLoopGoal(pi: ExtensionAPI): void {
 	const run = new LoopGoalRun(loopGoalHost, client, goal, loops, cfg);
 
 	// ── delivery helpers ───────────────────────────────────────────────────────────────────
+	/** Visible text only. It never starts a turn: a status line must not cost a model call, and under an active gate the turn it started would be judged and blocked. */
 	function sendVisible(text: string): void {
 		if (!text) return;
-		pi.sendMessage({ customType: REPORT_TYPE, content: text, display: true }, { deliverAs: "followUp", triggerTurn: true });
+		pi.sendMessage({ customType: REPORT_TYPE, content: text, display: true }, { deliverAs: "followUp", triggerTurn: false });
 	}
 
 	/** Visible text that starts a turn when the session is idle. */
@@ -317,7 +319,9 @@ export function registerLoopGoal(pi: ExtensionAPI): void {
 			pendingFinalReport(branch);
 			loopGoalRecord = projectLoopGoal(branch);
 			run.restore(loopGoalRecord);
+			// Loops first, then the abandoned-run check: it asks whether the run's loop came back.
 			const restored = loops.restore(readLoops(loaded.stateDir));
+			run.reconcile();
 			if (restored.firedLate && ctx.hasUI) ctx.ui.notify(`loop-goal: ${restored.firedLate} loop(s) missed their fire time and were run once.`, "info");
 			for (const warning of loaded.warnings) if (ctx.hasUI) ctx.ui.notify(`loop-goal config: ${warning}`, "warning");
 			updateStatus();
@@ -332,10 +336,9 @@ export function registerLoopGoal(pi: ExtensionAPI): void {
 			lastActive = ctx;
 			if (event.signal.aborted) return undefined;
 			const stopEvent = event as unknown as StopEvent;
-			const active = run.current;
 			// A loop-goal iteration is scored before the gate decides: a low score must not let
 			// the session finish just because the condition happens to read as satisfied.
-			if (active && (active.phase === "running" || active.phase === "stopped")) await run.afterTick();
+			await run.afterTick();
 			const gated = await goal.onStop(stopEvent);
 			if (gated) return gated;
 			return loops.keepalive();

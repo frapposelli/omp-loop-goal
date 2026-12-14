@@ -135,6 +135,9 @@ export interface LoopGoalRecord {
 	/** Last strong-result score, 0..4. */
 	lastScore: number | null;
 	lastReason: string;
+	/** Tool traffic seen at the last verification; a turn that adds none did no work. */
+	lastActivity?: number;
+	/** Consecutive verified turns with no score gain and no new tool activity. */
 	stalledTicks: number;
 	escalations: number;
 	autonomous: boolean;

@@ -5,7 +5,7 @@ import type { LoopGoalConfig } from "./config.ts";
 import type { JudgeClient } from "./judge.ts";
 import { JudgeError } from "./judge.ts";
 import { GOAL_ARM_INSTRUCTION, GOAL_COMPLETE_INSTRUCTION, Q, buildObjective, fill, goalGateQuestion, goalImpossibleQuestion } from "./prompts.ts";
-import { contentText, readTranscript, type BranchEntryLike } from "./state.ts";
+import { TOOL_ROLE, contentText, judgeMessage, readTranscript, type BranchEntryLike, type MessageLike } from "./state.ts";
 import { fitText, newId, normalizeForHash, redact } from "./textutil.ts";
 import type { GoalRecord, JudgeState, RecentMessage } from "./types.ts";
 
@@ -65,7 +65,7 @@ export function checkCondition(raw: string, cap: number): ConditionCheck {
 /** Compact, bounded judge state from the live transcript. */
 export function buildGoalState(opts: {
 	condition: string;
-	messages: ReadonlyArray<{ role?: string; content?: unknown }>;
+	messages: ReadonlyArray<MessageLike>;
 	lastAssistant?: string;
 	maxChars: number;
 	maxMessages: number;
@@ -73,11 +73,10 @@ export function buildGoalState(opts: {
 }): JudgeState {
 	const texts: RecentMessage[] = [];
 	for (const message of opts.messages) {
-		const role = message?.role;
-		if (role !== "user" && role !== "assistant") continue;
-		const text = contentText(message.content).text;
-		if (text) texts.push({ role, content: redact(text) });
+		const rendered = judgeMessage(message);
+		if (rendered) texts.push({ role: rendered.role, content: redact(rendered.content) });
 	}
+	const tools = texts.reduce((n, m) => (m.role === TOOL_ROLE ? n + 1 : n), 0);
 	const last = opts.lastAssistant?.trim();
 	if (last && texts[texts.length - 1]?.content !== last) texts.push({ role: "assistant", content: redact(last) });
 
@@ -98,8 +97,8 @@ export function buildGoalState(opts: {
 		original_task: "user asked for work to be done in this session",
 		current_task: "user asked for work to be done in this session",
 		recent_messages: picked,
-		message_count: texts.length,
-		tool_count: 0,
+		message_count: texts.length - tools,
+		tool_count: tools,
 		context_is_excerpt: true,
 		facts: [
 			opts.facts,
@@ -111,7 +110,7 @@ export function buildGoalState(opts: {
 }
 
 export interface StopEvent {
-	messages?: ReadonlyArray<{ role?: string; content?: unknown }>;
+	messages?: ReadonlyArray<MessageLike>;
 	last_assistant_message?: { content?: unknown; stopReason?: string };
 	stop_hook_active?: boolean;
 	signal?: AbortSignal;

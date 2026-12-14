@@ -252,8 +252,6 @@ export interface LoopHost {
 
 export interface StartOptions {
 	autonomous?: boolean;
-	/** Skip the immediate first run (used by `/loop-goal`, which ticks through its own path). */
-	deferFirst?: boolean;
 }
 
 export class LoopScheduler {
@@ -263,6 +261,8 @@ export class LoopScheduler {
 	private readonly pending = new Set<string>();
 	/** Loops the model explicitly stopped this turn (never blocked afterwards). */
 	private readonly stoppedByModel = new Set<string>();
+	/** Text of the next `/loop-goal` tick, owned by the run; `undefined` when no run is active. */
+	private loopGoalTick: (() => string | undefined) | undefined;
 
 	constructor(
 		private readonly host: LoopHost,
@@ -272,6 +272,14 @@ export class LoopScheduler {
 
 	configure(cfg: LoopGoalConfig): void {
 		this.cfg = cfg;
+	}
+
+	/**
+	 * The combined run supplies every `<<loop-goal>>` tick: only it knows the condition, the
+	 * iteration and the last score, and each tick it hands out counts as one iteration.
+	 */
+	onLoopGoalTick(provider: () => string | undefined): void {
+		this.loopGoalTick = provider;
 	}
 
 	get active(): LoopRecord[] {
@@ -331,13 +339,12 @@ export class LoopScheduler {
 		this.loops.set(record.id, record);
 		this.host.persist(record);
 		this.arm(record);
-		if (!opts.deferFirst) this.run(record);
-		else this.host.updateStatus();
+		this.run(record);
 		return { ok: true, loop: record };
 	}
 
 	/** Resolve a stored sentinel (or plain prompt) into this tick's text. */
-	resolvePrompt(record: LoopRecord, opts: { condition?: string; iteration?: number; maxIterations?: number; lastScore?: number | null; lastReason?: string } = {}): string {
+	resolvePrompt(record: Pick<LoopRecord, "prompt" | "ticks">, opts: { condition?: string; iteration?: number; maxIterations?: number; lastScore?: number | null; lastReason?: string } = {}): string {
 		const minDelay = this.cfg.loop.minDelaySeconds;
 		const maxDelay = this.cfg.loop.maxDelaySeconds;
 		const iteration = opts.iteration ?? record.ticks + 1;
@@ -370,8 +377,19 @@ export class LoopScheduler {
 	}
 
 	private run(record: LoopRecord): void {
-		// Resolve against the iteration this run *is*, then record it.
-		const text = this.resolvePrompt(record, { iteration: record.ticks + 1 });
+		let text: string;
+		if (record.prompt === LOOP_GOAL_SENTINEL) {
+			// A wakeup resolved here would carry no condition and never advance the run.
+			const tick = this.loopGoalTick?.();
+			if (tick === undefined) {
+				this.stop(record.id, "its loop-goal run is no longer active");
+				return;
+			}
+			text = tick;
+		} else {
+			// Resolve against the iteration this run *is*, then record it.
+			text = this.resolvePrompt(record, { iteration: record.ticks + 1 });
+		}
 		record.ticks += 1;
 		if (record.kind === "dynamic") this.pending.add(record.id);
 		this.host.persist(record);
@@ -502,6 +520,7 @@ export class LoopScheduler {
 
 /** Autonomous loops store a sentinel; a plain loop stores its prompt verbatim. */
 function protocolPrompt(prompt: string, autonomous: boolean, kind: "fixed" | "dynamic"): string {
-	if (!autonomous) return prompt;
+	// A sentinel already names its own protocol; replacing it would orphan the run behind it.
+	if (!autonomous || isSentinel(prompt)) return prompt;
 	return kind === "fixed" ? AUTONOMOUS_LOOP_SENTINEL : AUTONOMOUS_LOOP_DYNAMIC_SENTINEL;
 }

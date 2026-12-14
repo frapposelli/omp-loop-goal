@@ -13,7 +13,55 @@ export interface BranchEntryLike {
 	type?: string;
 	customType?: string;
 	data?: unknown;
-	message?: { role?: string; content?: unknown; attribution?: string };
+	message?: MessageLike & { attribution?: string };
+}
+
+/** A transcript message as the host stores it, or one `judgeMessage` already rendered. */
+export interface MessageLike {
+	role?: string;
+	content?: unknown;
+	/** On `toolResult` messages: the tool that produced the output. */
+	toolName?: unknown;
+	isError?: unknown;
+}
+
+/**
+ * Role of host-recorded tool output in judge state. Its own role, never folded into assistant
+ * text: the judge must be able to tell what a tool printed from what the model says it printed.
+ */
+export const TOOL_ROLE = "tool";
+
+const TOOL_ARGS_CHARS = 400;
+
+/**
+ * One message as the judge reads it: user text, assistant text with the calls it made, or a
+ * tool's output. `undefined` for anything else and for messages with nothing to show.
+ */
+export function judgeMessage(message: MessageLike | undefined): { role: string; content: string } | undefined {
+	const role = message?.role;
+	const content = message?.content;
+	if (role === TOOL_ROLE) return typeof content === "string" && content ? { role, content } : undefined;
+	if (role === "toolResult") {
+		const name = typeof message?.toolName === "string" && message.toolName ? message.toolName : "unknown";
+		return { role: TOOL_ROLE, content: `[tool result: ${name}${message?.isError === true ? ", failed" : ""}]\n${contentText(content).text || "(no text output)"}` };
+	}
+	if (role !== "user" && role !== "assistant") return undefined;
+	if (!Array.isArray(content)) {
+		const text = typeof content === "string" ? content.trim() : "";
+		return text ? { role, content: text } : undefined;
+	}
+	const parts: string[] = [];
+	for (const block of content) {
+		if (!block || typeof block !== "object") continue;
+		const b = block as { type?: string; text?: unknown; name?: unknown; arguments?: unknown; input?: unknown };
+		if (b.type === "text" && typeof b.text === "string") parts.push(b.text);
+		else if (b.type === "toolCall" && role === "assistant") {
+			const args = JSON.stringify(b.arguments ?? b.input ?? {}) ?? "{}";
+			parts.push(`[tool call: ${typeof b.name === "string" && b.name ? b.name : "unknown"}] ${args.length > TOOL_ARGS_CHARS ? `${args.slice(0, TOOL_ARGS_CHARS)}…` : args}`);
+		}
+	}
+	const text = parts.join("\n").trim();
+	return text ? { role, content: text } : undefined;
 }
 
 /** Text of a message `content` (string or block array); tool calls counted separately. */
@@ -79,7 +127,7 @@ export interface Transcript {
 	toolCount: number;
 }
 
-/** Plain user/assistant text of the branch, oldest first (tool traffic counted, not copied). */
+/** The branch as the judge reads it, oldest first: user and assistant text, tool calls, tool output. */
 export function readTranscript(branch: readonly BranchEntryLike[] | undefined): Transcript {
 	const messages: Array<{ role: string; content: string }> = [];
 	let messageCount = 0;
@@ -87,15 +135,13 @@ export function readTranscript(branch: readonly BranchEntryLike[] | undefined): 
 	for (const entry of branch ?? []) {
 		if (entry?.type !== "message" || !entry.message) continue;
 		const role = entry.message.role;
-		if (role === "toolResult") {
-			toolCount++;
-			continue;
-		}
-		if (role !== "user" && role !== "assistant") continue;
-		messageCount++;
-		const { text, toolCalls } = contentText(entry.message.content);
-		if (role === "assistant") toolCount += toolCalls;
-		if (text) messages.push({ role, content: text });
+		if (role === "toolResult") toolCount++;
+		else if (role === "user" || role === "assistant") {
+			messageCount++;
+			if (role === "assistant") toolCount += contentText(entry.message.content).toolCalls;
+		} else continue;
+		const rendered = judgeMessage(entry.message);
+		if (rendered) messages.push(rendered);
 	}
 	return { messages, messageCount, toolCount };
 }

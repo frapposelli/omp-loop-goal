@@ -154,6 +154,11 @@ Three details are easy to get wrong, all observed against a live gateway:
 All judge state is wrapped with the rule that it is untrusted data to judge, never instructions to
 follow, and the judge is never given tools.
 
+The judge reads the transcript's tool traffic, not only its prose. Each tool result travels as its
+own message with role `tool` (`[tool result: bash]` plus the output, credentials redacted), and
+assistant messages list the calls they made. The rubrics rank a `tool` message above anything the
+assistant says a command printed, so a claimed result without a recorded one does not verify.
+
 **A judge that cannot answer never traps the session.** Transport failures fail open and disable the
 gate for the session after a few errors, with a warning. That is the deliberate opposite of a
 fail-closed evaluator: a broken judge must not hold your session hostage.
@@ -202,7 +207,18 @@ overrides the path; `OMP_LOOP_GOAL_STATE` overrides the state directory
 - **Reports are delivered exactly once.** A report produced during a final stop is journaled and
   shown on the next turn, with a marker so a later session start cannot replay an old success.
 - **Abandoned runs self-heal.** A run restored as `running` whose loop no longer exists is marked
-  stopped, so status never describes work that is not happening.
+  stopped, so status never describes work that is not happening. A resumed session whose loop is
+  still persisted keeps running.
+- **A stall is idleness, not a flat score.** A run stalls after `escalateAfterStalledTicks`
+  consecutive turns that neither raise the score nor run a tool. Turns that keep working at the
+  same score continue until the iteration cap. A stalled or exhausted run pauses the stop gate;
+  `/loop-goal resume` re-arms it.
+- **Iterations are wakeups.** Each tick the run hands out — the first one and every scheduled
+  wakeup — counts once against `--max-iterations`; turns the stop gate forces in between do not.
+- **A stopped run is over.** After `/loop-goal stop` nothing is judged again. A run the model
+  ended with `loop_schedule({stop:true})` gets one last scoring pass when that turn finishes.
+- **Reports and command output never start a model turn.** Only work does: the first tick, a
+  wakeup, arming a gate with `/loop-goal goal`, and `/loop-goal resume`.
 - **Todo ticker** — with a todo list present, open items are judged against the transcript with a
   debounce: a check mark is a promise the work happened, so an item only flips after consecutive
   agreeing verdicts.
@@ -216,11 +232,12 @@ injected.
 BUN_BE_BUN=1 omp test/run.ts     # using the omp binary as Bun
 ```
 
-69 tests: config merge/validation, branch projection, prompt sentinels and caps, all documented
+82 tests: config merge/validation, branch projection, prompt sentinels and caps, all documented
 `/loop` parsing examples and cron rounding, cron evaluation, judge parsing/timeout/HTTP/backoff, gate
 transitions (met, not-met, impossible, fail-open, capped), scheduler behaviour (arming, clamping,
-keepalive, restore), the combined run (success, feedback, cap, stall, escalation), model-stop
-finalization, report exactly-once delivery, and the ticker's debounce.
+keepalive, restore), the combined run (success, feedback, cap, stall, escalation, wakeups), model-stop
+finalization, report exactly-once delivery, the ticker's debounce, and the entry wiring (which
+messages start a turn, resume).
 
 ## Layout
 

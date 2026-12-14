@@ -7,6 +7,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { DEFAULT_CONFIG, configPath, deepMerge, loadConfig, stateDir, validateConfig, type LoopGoalConfig } from "../config.ts";
+import { registerLoopGoal } from "../index.ts";
 import { handleLoopCommand, handleLoopGoalCommand, parseFlags, type CommandContext } from "../commands.ts";
 import { GoalController, buildGoalState, checkCondition, displayLength, type GoalHost } from "../goal.ts";
 import type { GatewayResponse, GatewayTransport } from "../gateway.ts";
@@ -271,7 +272,7 @@ test("transcript and touched files come from the branch", () => {
 		{ type: "message", message: { role: "toolResult" } },
 	];
 	const t = readTranscript(branch);
-	assert.deepEqual(t.messages.map((m) => m.role), ["user", "assistant"]);
+	assert.deepEqual(t.messages.map((m) => m.role), ["user", "assistant", "tool"]);
 	assert.equal(t.toolCount, 2);
 	assert.deepEqual(touchedFiles(branch), ["src/a.ts"]);
 });
@@ -361,6 +362,30 @@ test("the judge state is bounded and carries the condition", () => {
 	assert.equal(state.context_is_excerpt, true);
 });
 
+test("the judge reads recorded tool output under its own role, apart from what the assistant claims", () => {
+	const state = buildGoalState({
+		condition: "tests pass",
+		messages: [
+			{ role: "user", content: "make the tests pass" },
+			{ role: "assistant", content: [{ type: "toolCall", name: "bash", arguments: { command: "bun test" } }] },
+			{ role: "toolResult", toolName: "bash", content: [{ type: "text", text: "3 pass\n1 fail" }] },
+			{ role: "toolResult", toolName: "bash", isError: true, content: [{ type: "text", text: "token=sk-abcdefghijklmnopqrstuvwx" }] },
+			{ role: "assistant", content: [{ type: "text", text: "All tests pass." }] },
+		],
+		lastAssistant: "All tests pass.",
+		maxChars: 8000,
+		maxMessages: 10,
+	});
+	assert.deepEqual(state.recent_messages.map((m) => m.role), ["user", "assistant", "tool", "tool", "assistant"]);
+	assert.match(state.recent_messages[1].content, /\[tool call: bash\] \{"command":"bun test"\}/);
+	assert.equal(state.recent_messages[2].content, "[tool result: bash]\n3 pass\n1 fail");
+	assert.match(state.recent_messages[3].content, /^\[tool result: bash, failed\]/);
+	assert.equal(state.recent_messages[3].content.includes("sk-abcdefghijklmnopqrstuvwx"), false, "tool output is redacted before it leaves the machine");
+	assert.equal(state.tool_count, 2);
+	assert.equal(state.message_count, 3);
+	assert.match(goalGateQuestion("tests pass").instructions, /role `tool`/);
+	assert.match(strongResultQuestion("tests pass").instructions, /role `tool`/);
+});
 test("a judge that says satisfied lets the stop through and completes the goal", async () => {
 	const gw = fakeGateway();
 	const { host, log, persisted } = fakeGoalHost();
@@ -645,12 +670,14 @@ function loopGoalHarness(over: unknown = {}) {
 	const gw = fakeGateway();
 	const cfg = cfgWith(over);
 	const { host: goalHost, log, persisted } = fakeGoalHost();
-	const { host: loopHost, fired, visible } = fakeLoopHost();
+	const { host: loopHost, fired, visible, timers } = fakeLoopHost();
 	const client = new JudgeClient(gw);
 	const goal = new GoalController(goalHost, client, cfg);
 	const loops = new LoopScheduler(loopHost, cfg, () => 0);
 	const escalations: string[] = [];
 	let record: LoopGoalRecord | undefined;
+	/** Tool traffic the fake transcript reports; a test bumps it to simulate a turn that did work. */
+	const work = { activity: 0 };
 	const runHost: LoopGoalHost = {
 		sendVisible: (t) => visible.push(t),
 		persistReport: (t) => visible.push(t),
@@ -667,10 +694,18 @@ function loopGoalHarness(over: unknown = {}) {
 			escalations.push(tier);
 			return true;
 		},
-		stateFor: (r) => ({ messages: [{ role: "assistant", content: `working on ${r.condition}` }], facts: "no files" }),
+		stateFor: (r) => ({ messages: [{ role: "assistant", content: `working on ${r.condition}` }, { role: "toolResult", toolName: "bash", content: [{ type: "text", text: "1 fail" }] }], facts: "no files", activity: work.activity }),
 	};
 	const run = new LoopGoalRun(runHost, client, goal, loops, cfg, () => 0);
-	return { gw, cfg, goal, loops, run, fired, visible, escalations, log, get record() { return record; } };
+	return { gw, cfg, goal, loops, run, fired, visible, escalations, log, work, timers, get record() { return record; } };
+}
+
+/** One `session_stop` scoring pass answered with a normalized score (0..1 of the 0–4 ladder). */
+async function scoreTick(h: { run: LoopGoalRun; gw: FakeGateway }, score: number): Promise<void> {
+	const pending = h.run.afterTick();
+	await flush();
+	h.gw.respond(answers({ [Q.score]: scoreAnswer(score) }));
+	await pending;
 }
 
 test("a combined run starts the gate, fires the first tick, and reports success at the threshold", async () => {
@@ -742,6 +777,7 @@ test("a restored run whose loop vanished is marked stopped, not left running", a
 	const abandoned = { ...h.record!, phase: "running" as const };
 
 	h.run.restore(abandoned);
+	h.run.reconcile();
 	assert.equal(h.run.current?.phase, "stopped");
 	assert.match(h.run.current?.stopReason ?? "", /session ended before the iteration finished/);
 });
@@ -751,7 +787,60 @@ test("a restored run whose loop is still armed stays running", async () => {
 	assert.ok(h.loops.dynamicLoop(), "the loop is alive");
 	const live = { ...h.record!, phase: "running" as const };
 	h.run.restore(live);
+	h.run.reconcile();
 	assert.equal(h.run.current?.phase, "running");
+});
+test("a run restored before its loop is not judged abandoned until the loops are back", async () => {
+	const h = loopGoalHarness();
+	await h.run.start({ condition: "tests pass", autonomous: false, maxIterations: 5 });
+	const saved = h.loops.active.map((l) => ({ ...l }));
+	const running = { ...h.record! };
+
+	// A resumed session: fresh controllers, the journal's run first, then the persisted loops.
+	const next = loopGoalHarness();
+	next.run.restore(running);
+	assert.equal(next.run.current?.phase, "running", "restore alone must not decide: no loop exists yet");
+	next.loops.restore(saved);
+	next.run.reconcile();
+	assert.equal(next.run.current?.phase, "running");
+	assert.ok(next.loops.dynamicLoop(), "the run's loop is armed again");
+});
+test("a scheduled wakeup carries the condition and counts as the next iteration", async () => {
+	const h = loopGoalHarness();
+	await h.run.start({ condition: "tests pass", autonomous: false, maxIterations: 5 });
+	await scoreTick(h, 0.25);
+	assert.equal(h.fired.length, 1);
+
+	// The wakeup `afterTick` armed fires from the scheduler's timer, not from the run.
+	const timer = [...h.timers.values()].at(-1)!;
+	timer.fn();
+	assert.equal(h.fired.length, 2);
+	assert.match(h.fired[1], /<stop_condition>\ntests pass\n<\/stop_condition>/);
+	assert.match(h.fired[1], /Iteration 2\/5\. Last verifier score: 1\/4/);
+	assert.equal(h.record?.iteration, 2);
+});
+test("wakeups alone reach the iteration cap", async () => {
+	const h = loopGoalHarness();
+	await h.run.start({ condition: "never", autonomous: false, maxIterations: 2 });
+	h.work.activity = 1;
+	await scoreTick(h, 0.25);
+	assert.equal(h.record?.phase, "running");
+	[...h.timers.values()].at(-1)!.fn();
+	h.work.activity = 2;
+	await scoreTick(h, 0.25);
+	assert.equal(h.record?.phase, "exhausted");
+});
+test("a loop-goal wakeup with no run behind it stops its loop instead of firing an empty prompt", () => {
+	const { host, fired } = fakeLoopHost();
+	const loops = new LoopScheduler(host, cfgWith({}), () => 0);
+	loops.start({ interval: "", cron: "", cadence: "self-paced", prompt: LOOP_GOAL_SENTINEL, rounded: false, roundNote: "" });
+	assert.equal(fired.length, 0);
+	assert.equal(loops.active.length, 0);
+});
+test("loop.autonomous does not replace the loop-goal sentinel", async () => {
+	const h = loopGoalHarness({ loop: { autonomous: true } });
+	await h.run.start({ condition: "tests pass", autonomous: false, maxIterations: 5 });
+	assert.match(h.fired[0], /<stop_condition>\ntests pass\n<\/stop_condition>/);
 });
 test("the verifier reason states the score, and markMet keeps the gate's own evidence", async () => {
 	const h = loopGoalHarness();
@@ -800,6 +889,51 @@ test("a model-stopped run that verifies as complete reports success", async () =
 	assert.equal(h.record?.phase, "succeeded");
 	assert.equal(h.record?.lastScore, 4);
 });
+test("a model-stopped run that did not verify gets exactly one more pass at the end of its turn", async () => {
+	const h = loopGoalHarness();
+	await h.run.start({ condition: "tests pass", autonomous: false, maxIterations: 10 });
+	h.loops.schedule({ stop: true });
+	const stopping = h.run.modelStopped();
+	await flush();
+	h.gw.respond(answers({ [Q.score]: scoreAnswer(0.25) }));
+	await stopping;
+	assert.equal(h.record?.phase, "stopped");
+
+	// The turn went on to show its evidence: the end-of-turn pass verifies it.
+	const pending = h.run.afterTick();
+	await flush();
+	h.gw.respond(answers({ [Q.score]: scoreAnswer(1) }));
+	await flush();
+	h.gw.respond(answers({ [Q.gate]: boolAnswer(0.97) }));
+	await pending;
+	assert.equal(h.record?.phase, "succeeded");
+});
+test("an unverified model stop is scored once at the end of its turn, then left alone", async () => {
+	const h = loopGoalHarness();
+	await h.run.start({ condition: "tests pass", autonomous: false, maxIterations: 10 });
+	h.loops.schedule({ stop: true });
+	const stopping = h.run.modelStopped();
+	await flush();
+	h.gw.respond(answers({ [Q.score]: scoreAnswer(0.25) }));
+	await stopping;
+
+	await scoreTick(h, 0.25);
+	assert.equal(h.record?.phase, "stopped");
+	assert.equal(h.fired.length, 1, "a stopped run schedules nothing");
+	const calls = h.gw.requests.length;
+	await h.run.afterTick();
+	assert.equal(h.gw.requests.length, calls, "later turns are not judged");
+});
+test("a run the user stopped is never judged again", async () => {
+	const h = loopGoalHarness();
+	await h.run.start({ condition: "tests pass", autonomous: false, maxIterations: 10 });
+	h.run.stop("the user ran /loop-goal stop");
+	const reports = h.visible.length;
+	for (let i = 0; i < 5; i++) await h.run.afterTick();
+	assert.equal(h.gw.requests.length, 0);
+	assert.equal(h.record?.phase, "stopped");
+	assert.equal(h.visible.length, reports, "no late report for a run that is over");
+});
 test("the iteration cap stops the run with a reason", async () => {
 	const h = loopGoalHarness();
 	await h.run.start({ condition: "never", autonomous: false, maxIterations: 1 });
@@ -834,6 +968,27 @@ test("escalation without configured tiers stops the stalled run", async () => {
 		await pending;
 	}
 	assert.equal(h.record?.phase, "stalled");
+});
+test("a flat score is not a stall while the turns keep running tools", async () => {
+	const h = loopGoalHarness({ loopGoal: { tiers: [], escalateAfterStalledTicks: 3 } });
+	await h.run.start({ condition: "big refactor", autonomous: false, maxIterations: 20 });
+	for (let i = 1; i <= 8; i++) {
+		h.work.activity = i * 4;
+		await scoreTick(h, 0.5);
+	}
+	assert.equal(h.record?.phase, "running");
+	assert.equal(h.record?.stalledTicks, 0);
+});
+test("turns that run no tool and gain no score stall the run and release the gate", async () => {
+	const h = loopGoalHarness({ loopGoal: { tiers: [], escalateAfterStalledTicks: 3 } });
+	await h.run.start({ condition: "big refactor", autonomous: false, maxIterations: 20 });
+	h.work.activity = 4;
+	for (let i = 0; i < 3; i++) await scoreTick(h, 0.5);
+	assert.equal(h.record?.phase, "running", "two idle turns are not yet a stall");
+	await scoreTick(h, 0.5);
+	assert.equal(h.record?.phase, "stalled");
+	assert.equal(h.goal.goal?.status, "paused", "a run that gave up no longer blocks the stop");
+	assert.equal(await h.goal.onStop({ messages: [] }), undefined);
 });
 test("a combined run refuses to start twice and validates its condition", async () => {
 	const h = loopGoalHarness();
@@ -970,7 +1125,8 @@ test("/loop-goal pause and resume control the gate", async () => {
 	await handleLoopGoalCommand("goal x", h.ctx);
 	assert.match(await handleLoopGoalCommand("pause", h.ctx), /paused/);
 	assert.equal(h.goal.goal?.status, "paused");
-	assert.match(await handleLoopGoalCommand("resume", h.ctx), /resumed/);
+	assert.equal(await handleLoopGoalCommand("resume", h.ctx), "", "resuming is announced as a message that starts a turn");
+	assert.ok(h.sent.includes("Goal resumed."));
 	assert.equal(h.goal.goal?.status, "active");
 });
 test("/loop-goal status and config print the effective state", async () => {
@@ -1042,6 +1198,79 @@ test("the status report renders goal, loops and ticker sections", () => {
 	assert.match(text, /iterations 3\/25/);
 	assert.match(text, /ticker: 1\/1 item\(s\) judged done/);
 	assert.match(text, /\[x\] one/);
+});
+
+// ── entry wiring ──────────────────────────────────────────────────────────────────────────
+/** A host just real enough to drive `index.ts`: events, the command, the message log, the journal. */
+function fakeSession(sessionId: string, journal: BranchEntryLike[] = []) {
+	const handlers: Record<string, (event: unknown, ctx: unknown) => unknown> = {};
+	const sent: Array<{ content: string; triggerTurn: boolean }> = [];
+	const timers = new Set<object>();
+	let command: { handler(args: string, ctx: unknown): Promise<void> } | undefined;
+	let active = ["read"];
+	const anySchema: unknown = new Proxy(() => {}, { get: () => anySchema, apply: () => anySchema });
+	const pi = {
+		on: (name: string, fn: (event: unknown, ctx: unknown) => unknown) => void (handlers[name] = fn),
+		registerCommand: (_name: string, c: typeof command) => void (command = c),
+		registerTool: () => {},
+		registerMessageRenderer: () => {},
+		zod: anySchema,
+		sendMessage: (m: { content: string }, o: { triggerTurn: boolean }) => void sent.push({ content: m.content, triggerTurn: o.triggerTurn }),
+		appendEntry: (customType: string, data: unknown) => void journal.push({ type: "custom", customType, data: structuredClone(data) }),
+		getActiveTools: () => active,
+		setActiveTools: async (tools: string[]) => void (active = tools),
+		logger: {},
+	};
+	const ctx = {
+		agent: { kind: "main" },
+		hasUI: false,
+		cwd: "/work",
+		sessionManager: { getBranch: () => journal, getSessionId: () => sessionId },
+		setTimeout: () => {
+			const handle = {};
+			timers.add(handle);
+			return handle;
+		},
+		clearTimer: (handle: object) => void timers.delete(handle),
+	};
+	registerLoopGoal(pi as never);
+	return {
+		sent,
+		journal,
+		timers,
+		start: () => handlers.session_start({}, ctx),
+		shutdown: () => handlers.session_shutdown({}, ctx),
+		cmd: (args: string) => command!.handler(args, ctx),
+		run: () => projectLoopGoal(journal),
+	};
+}
+
+test("command output is shown without starting a model turn; only work does", async () => {
+	const s = fakeSession("wire-status");
+	await s.start();
+	await s.cmd("goal DONE.txt exists");
+	await s.cmd("status");
+	await s.cmd("pause");
+	const turnFor = (pattern: RegExp) => s.sent.find((m) => pattern.test(m.content))?.triggerTurn;
+	assert.equal(turnFor(/^Goal set:/), true, "arming a gate gets work moving");
+	assert.equal(turnFor(/^loop-goal · judge/), false, "a status report must not cost a turn the gate then judges");
+	assert.equal(turnFor(/^Goal paused/), false);
+	await s.cmd("resume");
+	assert.equal(turnFor(/^Goal resumed/), true);
+	await s.shutdown();
+});
+test("resuming a session keeps its loop-goal run running, with its loop armed", async () => {
+	const first = fakeSession("wire-resume");
+	await first.start();
+	await first.cmd("fix the build");
+	assert.equal(first.run()?.phase, "running");
+
+	const resumed = fakeSession("wire-resume", first.journal);
+	await resumed.start();
+	assert.equal(resumed.run()?.phase, "running");
+	assert.equal(resumed.timers.size, 1, "the persisted wakeup is armed again");
+	await first.shutdown();
+	await resumed.shutdown();
 });
 
 // ── runner ────────────────────────────────────────────────────────────────────────────────
