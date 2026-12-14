@@ -13,13 +13,6 @@ export const TICKER_QUESTION_PREFIX = "done_";
 /** An item's text inside its question; a todo line is a sentence, not a document. */
 const ITEM_CHARS = 600;
 
-export interface TickerHost {
-	persist(record: TickerRecord): void;
-	/** Hidden instruction asking the model to commit the ticker's verdicts through `todo`. */
-	sendHidden(text: string): void;
-	notify(text: string, level?: "info" | "warning" | "error"): void;
-}
-
 export interface TickerOptions {
 	messages: ReadonlyArray<MessageLike>;
 	phases: readonly TodoPhase[];
@@ -32,8 +25,6 @@ export interface TickerVerdict {
 	confirmedDone: Array<{ key: string; content: string; evidence: string }>;
 	/** Items judged done this tick but not yet at the debounce. */
 	pending: Array<{ key: string; content: string; evidence: string }>;
-	/** Items the model may have regressed; surfaced only in the report. */
-	regressed: Array<{ key: string; content: string }>;
 	updated: TickerRecord;
 }
 
@@ -50,7 +41,7 @@ export async function runTicker(
 ): Promise<TickerVerdict> {
 	const items = openTodoItems(opts.phases);
 	const updated: TickerRecord = { updatedAt: now(), items: {} };
-	if (!items.length) return { confirmedDone: [], pending: [], regressed: [], updated };
+	if (!items.length) return { confirmedDone: [], pending: [], updated };
 
 	const questions: Questions = {};
 	for (const item of items) {
@@ -72,7 +63,6 @@ export async function runTicker(
 
 	const confirmedDone: TickerVerdict["confirmedDone"] = [];
 	const pending: TickerVerdict["pending"] = [];
-	const regressed: TickerVerdict["regressed"] = [];
 	const debounce = Math.max(1, cfg.ticker.debounceTicks);
 
 	for (const item of items) {
@@ -94,12 +84,10 @@ export async function runTicker(
 			// the debounce the model was already asked; asking again every turn is noise.
 			if (next.doneStreak === debounce) confirmedDone.push({ key: item.key, content: item.content, evidence: next.evidence });
 			else if (next.doneStreak < debounce) pending.push({ key: item.key, content: item.content, evidence: next.evidence });
-		} else if (prev?.lastJudged) {
-			regressed.push({ key: item.key, content: item.content });
 		}
 	}
 
-	return { confirmedDone, pending, regressed, updated };
+	return { confirmedDone, pending, updated };
 }
 
 function hashKey(key: string): string {

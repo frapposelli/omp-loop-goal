@@ -30,8 +30,6 @@ export interface LoopGoalConfig {
 		maxJobs: number;
 		expiryDays: number;
 		autonomous: boolean;
-		/** A tick with no agent_end within this window is treated as lost. */
-		stallMinutes: number;
 	};
 	loopGoal: {
 		maxIterations: number;
@@ -60,7 +58,6 @@ export const DEFAULT_CONFIG: LoopGoalConfig = {
 		maxJobs: 50,
 		expiryDays: 30,
 		autonomous: false,
-		stallMinutes: 30,
 	},
 	loopGoal: { maxIterations: 30, successScore: 3, escalateAfterStalledTicks: 3, tiers: [] },
 	ticker: { enabled: true, debounceTicks: 2, maxMessages: 40 },
@@ -122,7 +119,6 @@ export function validateConfig(raw: LoopGoalConfig): { config: LoopGoalConfig; w
 			maxJobs: clampNum(raw.loop?.maxJobs, d.loop.maxJobs, 1, 500),
 			expiryDays: clampNum(raw.loop?.expiryDays, d.loop.expiryDays, 1, 365),
 			autonomous: raw.loop?.autonomous === true,
-			stallMinutes: clampNum(raw.loop?.stallMinutes, d.loop.stallMinutes, 1, 1440),
 		},
 		loopGoal: {
 			maxIterations: clampNum(raw.loopGoal?.maxIterations, d.loopGoal.maxIterations, 1, 500),
@@ -166,7 +162,6 @@ export interface LoadedConfig {
 	warnings: string[];
 	path: string;
 	stateDir: string;
-	disabled: boolean;
 }
 
 export function loadConfig(file: string = configPath(), env: NodeJS.ProcessEnv = process.env): LoadedConfig {
@@ -180,6 +175,5 @@ export function loadConfig(file: string = configPath(), env: NodeJS.ProcessEnv =
 		warnings,
 		path: file,
 		stateDir: stateDir(env),
-		disabled,
 	};
 }

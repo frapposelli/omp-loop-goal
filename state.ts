@@ -23,6 +23,8 @@ export interface MessageLike {
 	/** On `toolResult` messages: the tool that produced the output. */
 	toolName?: unknown;
 	isError?: unknown;
+	/** On assistant messages: what the request cost. */
+	usage?: unknown;
 }
 
 /**
@@ -144,6 +146,23 @@ export function readTranscript(branch: readonly BranchEntryLike[] | undefined): 
 		if (rendered) messages.push(rendered);
 	}
 	return { messages, messageCount, toolCount };
+}
+
+/**
+ * Tokens the branch's assistant turns consumed at full price: input, output and cache writes.
+ * Cache reads are left out: every request re-reads the whole context, so counting them would
+ * charge a budget for the conversation's length rather than for the work done.
+ */
+export function tokensSpent(branch: readonly BranchEntryLike[] | undefined): number {
+	let total = 0;
+	for (const entry of branch ?? []) {
+		if (entry?.type !== "message" || entry.message?.role !== "assistant") continue;
+		const usage = entry.message.usage;
+		if (!usage || typeof usage !== "object") continue;
+		const { input, output, cacheWrite } = usage as { input?: unknown; output?: unknown; cacheWrite?: unknown };
+		for (const part of [input, output, cacheWrite]) if (typeof part === "number" && Number.isFinite(part)) total += part;
+	}
+	return total;
 }
 
 export interface TodoPhase {

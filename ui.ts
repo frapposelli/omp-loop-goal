@@ -7,7 +7,6 @@ export interface ChipState {
 	goal?: { iterations: number; max: number; status: string };
 	loop?: { nextFireAt: number; cadence: string; ticks: number };
 	loopGoal?: { iteration: number; max: number; score: number | null; phase: string };
-	ticker?: { confirmed: number; open: number };
 	now: number;
 }
 
@@ -25,7 +24,6 @@ export function renderChip(state: ChipState): string | undefined {
 		const wait = state.loop.nextFireAt > 0 ? humanDelta(state.loop.nextFireAt - state.now) : "next turn";
 		parts.push(`${glyph} loop ${state.loop.cadence} · ${wait}`);
 	}
-	if (state.ticker && state.ticker.confirmed > 0) parts.push(`${glyph} ${state.ticker.confirmed} done`);
 	return parts.length ? parts.join("  ") : undefined;
 }
 

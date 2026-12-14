@@ -90,6 +90,16 @@ flag-shaped text goes after `--`, which ends flag parsing and keeps the rest ver
 
 A lone word that is not a subcommand is reported as unknown rather than started as a run.
 
+Flags:
+
+- `--max-iterations N` caps the run's ticks (the first one and every wakeup).
+- `--budget N` is a token budget. The run ends as exhausted once the session has spent N tokens
+  since it started, counting input, output and cache writes of every assistant turn; cache reads
+  are not counted. The same number is passed to native goal mode as its `token_budget`.
+- `--autonomous` (or `loop.autonomous` in the config) marks the run as unattended: its first tick
+  carries the autonomous preamble and later ticks a one-line reminder of its rule on irreversible
+  actions. On `/loop-goal loop` the setting wraps your prompt in the same framing.
+
 ### Loop intervals
 
 Parsing follows Claude's `/loop` rules exactly.
@@ -142,6 +152,10 @@ continuation audit applies.
 Sending that instruction is not evidence the model acted on it — it can be journaled and never reach
 context. The extension tracks the request and, if no `goal_updated` arrives within a turn, warns
 that it is enforcing the condition alone rather than pretending native goal mode is running.
+
+The two are not symmetric. Dropping the native goal yourself (`/goal`) releases the extension's gate
+too. The model dropping it through its own `goal` tool does not: the gate keeps judging, with a
+warning, until the judge is satisfied or you run `/loop-goal stop`.
 
 ## Judge
 
@@ -203,8 +217,7 @@ overrides the path; `OMP_LOOP_GOAL_STATE` overrides the state directory
     "maxDelaySeconds": 3600,
     "maxJobs": 50,
     "expiryDays": 30,
-    "autonomous": false,
-    "stallMinutes": 30
+    "autonomous": false
   },
   "loopGoal": { "maxIterations": 30, "successScore": 3, "escalateAfterStalledTicks": 3, "tiers": [] },
   "ticker": { "enabled": true, "debounceTicks": 2, "maxMessages": 40 },
@@ -257,7 +270,7 @@ injected.
 BUN_BE_BUN=1 omp test/run.ts     # using the omp binary as Bun
 ```
 
-98 tests: config merge/validation, branch projection, prompt sentinels and caps, all documented
+104 tests: config merge/validation, branch projection, prompt sentinels and caps, all documented
 `/loop` parsing examples and cron rounding, cron evaluation, judge parsing/timeout/HTTP/backoff, gate
 transitions (met, not-met, impossible, fail-open, capped), scheduler behaviour (arming, clamping,
 keepalive, restore), the combined run (success, feedback, cap, stall, escalation, wakeups), model-stop

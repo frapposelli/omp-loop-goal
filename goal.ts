@@ -112,7 +112,6 @@ export function buildGoalState(opts: {
 export interface StopEvent {
 	messages?: ReadonlyArray<MessageLike>;
 	last_assistant_message?: { content?: unknown; stopReason?: string };
-	stop_hook_active?: boolean;
 	signal?: AbortSignal;
 }
 
@@ -131,18 +130,13 @@ export class GoalController {
 		private readonly now: () => number = Date.now,
 	) {}
 
-	configure(cfg: LoopGoalConfig): void {
-		this.cfg = cfg;
-	}
-
-
 	get goal(): GoalRecord | undefined {
 		return this.record;
 	}
 
 	/** Rehydrate from persisted session state (a resumed session keeps its gate). */
 	restore(record: GoalRecord | undefined): void {
-		this.record = record && record.status !== "cleared" ? record : record;
+		this.record = record;
 		this.gateDisabled = record?.status === "capped";
 	}
 

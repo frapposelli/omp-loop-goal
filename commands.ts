@@ -5,9 +5,9 @@ import { GOAL_DROP_INSTRUCTION, GOAL_PAUSE_INSTRUCTION, GOAL_RESUME_INSTRUCTION,
 import type { GoalController } from "./goal.ts";
 import type { LoopScheduler } from "./loop.ts";
 import { parseLoop } from "./loop.ts";
-import { touchedFiles, type BranchEntryLike } from "./state.ts";
+import { projectTicker, touchedFiles, type BranchEntryLike } from "./state.ts";
 import { humanDelta, runReport, statusReport, truncate } from "./ui.ts";
-import type { DecisionRecord, LoopGoalRecord, LoopRecord } from "./types.ts";
+import type { LoopGoalRecord, LoopRecord } from "./types.ts";
 
 export interface CommandContext {
 	cfg: LoopGoalConfig;
@@ -16,21 +16,15 @@ export interface CommandContext {
 	goal: GoalController;
 	loops: LoopScheduler;
 	loopGoal: { get(): LoopGoalRecord | undefined; stop(reason: string): void; start(input: string, opts: { autonomous: boolean; maxIterations: number; budget: number | undefined }): { ok: true } | { ok: false; error: string } };
-	persistGoal(): void;
-	persistLoopGoal(record: LoopGoalRecord): void;
 	sendVisible(text: string): void;
 	sendVisibleTurn(text: string): void;
 	sendHidden(text: string): void;
-	/** Deliver a tick prompt now, starting a turn. */
-	fireUser(prompt: string): void;
 	notify(text: string, level?: "info" | "warning" | "error"): void;
 	updateStatus(): void;
 	branch(): readonly BranchEntryLike[];
 	sessionId(): string;
 	judgeUnavailable(): boolean;
 	now(): number;
-	/** Recent decision log rows for the report, newest last. */
-	recentDecisions(limit: number): DecisionRecord[];
 }
 
 const GOAL_USAGE = [
@@ -71,7 +65,7 @@ export async function handleLoopGoalCommand(args: string | undefined, ctx: Comma
 				goal: ctx.goal.goal,
 				loopGoal: ctx.loopGoal.get(),
 				loops: ctx.loops.active,
-				ticker: undefined,
+				ticker: projectTicker(ctx.branch()),
 				judgeUnavailable: ctx.judgeUnavailable(),
 				sessionId: ctx.sessionId(),
 				now: ctx.now(),
@@ -165,15 +159,17 @@ async function startCombined(ctx: CommandContext, raw: string, force: boolean): 
 	const existing = ctx.loopGoal.get();
 	if (existing && existing.phase === "running" && !force)
 		return `A loop-goal run is already active (${existing.iteration}/${existing.maxIterations}, score ${existing.lastScore ?? "—"}/4).\nRun /loop-goal status, /loop-goal new <condition> to replace it, or /loop-goal stop.`;
+	const autonomous = flags.autonomous || ctx.cfg.loop.autonomous;
 	const started = await ctx.loopGoal.start(flags.condition, {
-		autonomous: flags.autonomous || ctx.cfg.loop.autonomous,
+		autonomous,
 		maxIterations: flags.maxIterations ?? ctx.cfg.loopGoal.maxIterations,
 		budget: flags.budget,
 	});
 	if (!started.ok) return started.error;
 	ctx.updateStatus();
 	const goal = ctx.goal.goal;
-	const parts = [`Loop goal started${flags.autonomous ? " (autonomous)" : ""}.`];
+	const parts = [`Loop goal started${autonomous ? " (autonomous: ticks carry the unattended-work rules)" : ""}.`];
+	if (flags.budget) parts.push(`Token budget: ${flags.budget} (input, output and cache writes, counted from now)`);
 	if (goal) parts.push(`Stop gate: ${goal.condition}`);
 	parts.push(`Iteration cap: ${flags.maxIterations ?? ctx.cfg.loopGoal.maxIterations} · success at score ${ctx.cfg.loopGoal.successScore}/4`);
 	parts.push("Working now; each turn is verified by the judge before the next one is scheduled.");

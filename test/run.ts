@@ -13,16 +13,13 @@ import { GoalController, buildGoalState, checkCondition, displayLength, type Goa
 import type { GatewayResponse, GatewayTransport } from "../gateway.ts";
 import { GatewayUnavailableError } from "../gateway.ts";
 import { JUDGE_BACKOFF_MS, JudgeClient, JudgeError, levelFromScore, parseJudgeResponse } from "../judge.ts";
-import { KEEPALIVE_MAX_BLOCKS, LoopScheduler, compileCron, cronMatches, cronOf, nextCronFire, parseLoop, type LoopHost } from "../loop.ts";
+import { KEEPALIVE_MAX_BLOCKS, MAX_TIMER_MS, LoopScheduler, compileCron, cronMatches, cronOf, nextCronFire, parseLoop, type LoopHost } from "../loop.ts";
 import { LoopGoalRun, type LoopGoalHost } from "../loopgoal.ts";
 import {
-	AUTONOMOUS_LOOP_DYNAMIC_SENTINEL,
-	AUTONOMOUS_LOOP_SENTINEL,
 	AUTONOMOUS_PREAMBLE,
 	AUTONOMOUS_TICK,
 	GOAL_ARM_INSTRUCTION,
 	GOAL_GATE_QUESTION,
-	LOOP_CONTINUE_QUESTION,
 	LOOP_GOAL_SENTINEL,
 	LOOP_GOAL_TICK,
 	Q,
@@ -35,7 +32,7 @@ import {
 	isSentinel,
 	strongResultQuestion,
 } from "../prompts.ts";
-import { FINAL_REPORT_DELIVERED_ENTRY, FINAL_REPORT_ENTRY, projectGoal, projectLoopGoal, projectTodos, openTodoItems, readTranscript, touchedFiles, undeliveredFinalReport, GOAL_ENTRY, type BranchEntryLike } from "../state.ts";
+import { FINAL_REPORT_DELIVERED_ENTRY, FINAL_REPORT_ENTRY, projectGoal, projectLoopGoal, projectTodos, openTodoItems, readTranscript, tokensSpent, touchedFiles, undeliveredFinalReport, GOAL_ENTRY, type BranchEntryLike } from "../state.ts";
 import { runTicker, tickerCommitPrompt, TICKER_QUESTION_PREFIX } from "../ticker.ts";
 import { humanDelta, renderChip, statusReport } from "../ui.ts";
 import type { JudgeAnswer, JudgeState, LoopGoalRecord, LoopRecord, Questions, TickerRecord } from "../types.ts";
@@ -100,7 +97,6 @@ function answers(map: Record<string, JudgeAnswer>, model = "fake-judge") {
 
 const boolAnswer = (p: number): JudgeAnswer => ({ type: "noul", noul: p, confidence: Math.max(p, 1 - p) });
 const scoreAnswer = (p: number): JudgeAnswer => ({ type: "score", score: p, confidence: 0.9 });
-const choiceAnswer = (choice: string): JudgeAnswer => ({ type: "choice", choice, confidence: 0.8 });
 
 function fakeGoalHost() {
 	const log: { hidden: string[]; visible: string[]; notified: string[] } = { hidden: [], visible: [], notified: [] };
@@ -194,7 +190,6 @@ test("a broken config file warns instead of throwing", () => {
 
 // ── prompts ─────────────────────────────────────────────────────────────────────────────────
 test("sentinel detection and autonomous preamble survive verbatim", () => {
-	assert.equal(isSentinel(AUTONOMOUS_LOOP_SENTINEL), true);
 	assert.equal(isSentinel(LOOP_GOAL_SENTINEL), true);
 	assert.equal(isSentinel("check the deploy"), false);
 	assert.match(AUTONOMOUS_PREAMBLE, /^# Autonomous loop check/);
@@ -232,10 +227,8 @@ test("score question criteria are an ordered level list (the gateway rejects a m
 	assert.deepEqual(STRONG_RESULT_QUESTION.criteria.map((c) => c.level), [0, 1, 2, 3, 4]);
 	assert.equal(GOAL_GATE_QUESTION.type, "noul");
 	assert.equal(STRONG_RESULT_QUESTION.type, "score");
-	assert.equal(LOOP_CONTINUE_QUESTION.type, "choice");
 	assert.equal(TICKER_QUESTION.instructions.includes("A check mark is a promise"), true);
-	assert.ok(Q.score && Q.gate && Q.loop && Q.ticker && Q.impossible);
-	assert.ok(LOOP_CONTINUE_QUESTION.criteria.continue);
+	assert.ok(Q.score && Q.gate && Q.impossible);
 });
 
 // ── state projection ───────────────────────────────────────────────────────────────────────
@@ -581,8 +574,6 @@ test("judge responses are validated; malformed answers are rejected", () => {
 	const mixed = parseJudgeResponse({ answers: { [Q.gate]: boolAnswer(0.6), [Q.score]: { type: "score", score: "high" } } }, questions);
 	assert.equal(mixed.answers[Q.score], undefined);
 	assert.equal((mixed.answers[Q.gate] as { noul: number }).noul, 0.6);
-	const choiceWrong: Questions = { verdict: { type: "choice", instructions: "", criteria: { a: "" } } };
-	assert.throws(() => parseJudgeResponse({ answers: { verdict: { type: "choice", choice: "z" } } }, choiceWrong), JudgeError);
 });
 test("judgeBool applies the threshold and judgeScore maps onto the level ladder", async () => {
 	const gw = fakeGateway();
@@ -735,16 +726,40 @@ test("the keepalive never blocks a turn that ended in an error", () => {
 	assert.match(loops.dynamicLoop()!.delayReason, /ended in an error/);
 	assert.ok(loops.dynamicLoop()!.nextFireAt > 0, "the loop is re-armed rather than retried at once");
 });
-test("autonomous loops store a sentinel and resolve to the preamble on the first tick only", () => {
-	const { host, fired } = fakeLoopHost();
-	const loops = new LoopScheduler(host, cfgWith({}), () => 0);
-	loops.start(parseLoop("maintain the PR")!, { autonomous: true });
-	const record = loops.dynamicLoop();
-	assert.equal(record?.prompt, AUTONOMOUS_LOOP_DYNAMIC_SENTINEL);
-	assert.match(fired[0], /# Autonomous loop check/);
-	const later = loops.resolvePrompt(record!, { iteration: 2 });
-	assert.match(later, /# Autonomous loop tick/);
-	assert.equal(later.includes("# Autonomous loop check"), false);
+test("an autonomous loop keeps the user's prompt inside the unattended framing, on every tick", () => {
+	for (const loops of [new LoopScheduler(fakeLoopHost().host, cfgWith({}), () => 0), new LoopScheduler(fakeLoopHost().host, cfgWith({ loop: { autonomous: true } }), () => 0)]) {
+		const started = loops.start(parseLoop("maintain the PR and roll back if red")!, { autonomous: true });
+		assert.equal(started.ok, true);
+		const record = loops.dynamicLoop()!;
+		assert.equal(record.prompt, "maintain the PR and roll back if red");
+		const first = loops.resolvePrompt(record, { iteration: 1 });
+		assert.match(first, /# Autonomous loop check/);
+		assert.match(first, /## This loop's prompt\n\nmaintain the PR and roll back if red/);
+		const later = loops.resolvePrompt(record, { iteration: 2 });
+		assert.match(later, /# Autonomous loop tick/);
+		assert.match(later, /Original task: maintain the PR and roll back if red/);
+		assert.equal(later.includes("# Autonomous loop check"), false);
+	}
+});
+test("a fire time further out than one timer can hold is reached in hops, not fired at once", () => {
+	const { host, fired, timers } = fakeLoopHost();
+	let now = new Date(2026, 0, 1, 0, 30).getTime();
+	const loops = new LoopScheduler(host, cfgWith({ loop: { expiryDays: 365 } }), () => now);
+	loops.start(parseLoop("30d rotate the keys")!);
+	assert.equal(fired.length, 1, "the loop ran once when it started");
+	const due = loops.active[0].nextFireAt;
+	assert.ok(due - now > MAX_TIMER_MS, "the next slot (the 31st) is beyond a 32-bit timer");
+
+	const hop = [...timers.values()].at(-1)!;
+	assert.equal(hop.ms, MAX_TIMER_MS);
+	now += hop.ms;
+	hop.fn();
+	assert.equal(fired.length, 1, "the hop re-arms; it does not run the loop");
+	const last = [...timers.values()].at(-1)!;
+	assert.equal(last.ms, due - now);
+	now = due;
+	last.fn();
+	assert.equal(fired.length, 2);
 });
 test("loop-goal tick text escalates from a first directive to reminder plus feedback", () => {
 	const { host } = fakeLoopHost();
@@ -780,7 +795,7 @@ function loopGoalHarness(over: unknown = {}) {
 	const escalations: string[] = [];
 	let record: LoopGoalRecord | undefined;
 	/** Tool traffic the fake transcript reports; a test bumps it to simulate a turn that did work. */
-	const work = { activity: 0 };
+	const work = { activity: 0, tokens: 0 };
 	const runHost: LoopGoalHost = {
 		sendVisible: (t) => visible.push(t),
 		report: (t) => visible.push(t),
@@ -797,6 +812,7 @@ function loopGoalHarness(over: unknown = {}) {
 			escalations.push(tier);
 			return true;
 		},
+		tokensSpent: () => work.tokens,
 		stateFor: (r) => ({ messages: [{ role: "assistant", content: `working on ${r.condition}` }, { role: "toolResult", toolName: "bash", content: [{ type: "text", text: "1 fail" }] }], facts: "no files", activity: work.activity }),
 	};
 	const run = new LoopGoalRun(runHost, client, goal, loops, cfg, () => 0);
@@ -934,6 +950,56 @@ test("a wakeup the model scheduled survives the end-of-turn default; a turn that
 	// The gate forces another turn; this one ends without a `loop_schedule` call.
 	await scoreTick(h, 0.25);
 	assert.equal(h.loops.dynamicLoop()?.nextFireAt, h.cfg.loop.defaultDelaySeconds * 1000);
+});
+test("--budget ends the run on tokens spent since it started, not on iterations", async () => {
+	const h = loopGoalHarness();
+	h.work.tokens = 900_000;
+	await h.run.start({ condition: "tests pass", autonomous: false, maxIterations: 50, budget: 5 });
+	h.work.activity = 1;
+	h.work.tokens += 4;
+	await scoreTick(h, 0.25);
+	assert.equal(h.record?.phase, "running", "four tokens into a budget of five; earlier session spend does not count");
+	h.work.activity = 2;
+	h.work.tokens += 3;
+	await scoreTick(h, 0.25);
+	assert.equal(h.record?.phase, "exhausted");
+	assert.match(h.record?.stopReason ?? "", /token budget reached \(7 of 5 tokens\)/);
+
+	const big = loopGoalHarness();
+	await big.run.start({ condition: "tests pass", autonomous: false, maxIterations: 50, budget: 200_000 });
+	for (let i = 1; i <= 6; i++) {
+		big.work.activity = i;
+		await scoreTick(big, 0.25);
+	}
+	assert.equal(big.record?.phase, "running", "a real token budget is not an iteration count");
+});
+test("token spend counts input, output and cache writes of assistant turns, not cache reads", () => {
+	const turn = (usage: unknown) => ({ type: "message", message: { role: "assistant", content: "x", usage } }) as BranchEntryLike;
+	const branch = [turn({ input: 4, output: 181, cacheRead: 5000, cacheWrite: 100, totalTokens: 5285 }), turn({ input: 2, output: 363, cacheRead: 19926, cacheWrite: 0 }), turn(undefined), msg("user", "hi")];
+	assert.equal(tokensSpent(branch), 650);
+});
+test("--autonomous puts the unattended-work rules on a loop-goal run's ticks", async () => {
+	const h = loopGoalHarness();
+	await h.run.start({ condition: "tests pass", autonomous: true, maxIterations: 5 });
+	assert.match(h.fired[0], /^# Autonomous loop check/);
+	assert.match(h.fired[0], /<stop_condition>\ntests pass\n<\/stop_condition>/);
+	await scoreTick(h, 0.25);
+	[...h.timers.values()].at(-1)!.fn();
+	assert.match(h.fired[1], /^You are on a timer; the user is away\./);
+	assert.match(h.fired[1], /Iteration 2\/5/);
+
+	const attended = loopGoalHarness();
+	await attended.run.start({ condition: "tests pass", autonomous: false, maxIterations: 5 });
+	assert.equal(attended.fired[0].includes("Autonomous loop check"), false);
+});
+test("the model cannot replace a loop-goal loop's prompt through loop_schedule", async () => {
+	const h = loopGoalHarness();
+	await h.run.start({ condition: "tests pass", autonomous: false, maxIterations: 5 });
+	h.loops.schedule({ delaySeconds: 90, reason: "waiting for CI", prompt: h.fired[0] });
+	assert.equal(h.loops.dynamicLoop()?.prompt, LOOP_GOAL_SENTINEL);
+	await scoreTick(h, 0.25);
+	[...h.timers.values()].at(-1)!.fn();
+	assert.equal(h.record?.iteration, 2, "the wakeup is still the run's own tick");
 });
 test("wakeups alone reach the iteration cap", async () => {
 	const h = loopGoalHarness();
@@ -1210,19 +1276,15 @@ function commandHarness() {
 			stop: (reason) => h.run.stop(reason),
 			start: (input, opts) => h.run.start({ condition: input, autonomous: opts.autonomous, maxIterations: opts.maxIterations, budget: opts.budget }),
 		},
-		persistGoal: () => {},
-		persistLoopGoal: () => {},
 		sendVisible: (t) => sent.push(t),
 		sendVisibleTurn: (t) => sent.push(t),
 		sendHidden: () => {},
-		fireUser: (p) => h.fired.push(p),
 		notify: () => {},
 		updateStatus: () => {},
 		branch: () => [msg("assistant", "did the work")],
 		sessionId: () => "session-1",
 		judgeUnavailable: () => false,
 		now: () => 0,
-		recentDecisions: () => [],
 	};
 	return { ...h, ctx, sent, get record() { return h.record; } };
 }
@@ -1423,6 +1485,8 @@ function fakeSession(sessionId: string, journal: BranchEntryLike[] = [], gw: Gat
 		journal,
 		timers,
 		start: () => handlers.session_start({}, ctx),
+		emit: (name: string, event: unknown) => handlers[name](event, ctx),
+		goal: () => projectGoal(journal),
 		stop: () => handlers.session_stop({ signal: new AbortController().signal, messages: [], last_assistant_message: { content: "done", stopReason: "stop" } }, ctx),
 		agentEnd: () => handlers.agent_end({}, ctx),
 		shutdown: () => handlers.session_shutdown({}, ctx),
@@ -1495,6 +1559,20 @@ test("a final report reaches the transcript exactly once, whichever path ends th
 	await later.agentEnd();
 	assert.equal(reports(later), 0, "a delivered report is not replayed by a later session");
 	await later.shutdown();
+});
+test("a native goal the worker drops does not release the gate; one the user drops does", async () => {
+	const s = fakeSession("wire-native-drop");
+	await s.start();
+	await s.cmd("goal DONE.txt exists");
+
+	await s.emit("tool_call", { toolName: "goal", input: { op: "drop" } });
+	await s.emit("goal_updated", { goal: null });
+	await s.emit("tool_result", { toolName: "goal" });
+	assert.equal(s.goal()?.status, "active", "the worker cannot switch off the gate that judges it");
+
+	await s.emit("goal_updated", { goal: null });
+	assert.equal(s.goal()?.status, "cleared", "dropping the goal from the host's own UI still frees the session");
+	await s.shutdown();
 });
 test("the ticker only judges while a goal, run or loop is active", async () => {
 	const todo = { type: "message", message: { role: "toolResult", details: { op: "init", phases: phases() } } } as BranchEntryLike;

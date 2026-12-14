@@ -27,6 +27,8 @@ export interface LoopGoalHost {
 	fireTick(prompt: string): void;
 	/** Change the working model for later ticks (escalation). */
 	escalate(tier: string): Promise<boolean>;
+	/** Tokens the session has spent so far (input, output and cache writes). */
+	tokensSpent(): number;
 	/** Judge state for the current turn; `activity` counts the transcript's tool traffic. */
 	stateFor(record: LoopGoalRecord): { messages: ReadonlyArray<MessageLike>; facts: string; activity: number };
 }
@@ -48,10 +50,6 @@ export class LoopGoalRun {
 		private readonly now: () => number = Date.now,
 	) {
 		this.loops.onLoopGoalTick(() => this.nextTickText());
-	}
-
-	configure(cfg: LoopGoalConfig): void {
-		this.cfg = cfg;
 	}
 
 	get current(): LoopGoalRecord | undefined {
@@ -97,6 +95,7 @@ export class LoopGoalRun {
 			escalations: 0,
 			autonomous: input.autonomous,
 			tokenBudget: input.budget ?? null,
+			...(input.budget ? { tokenBase: this.host.tokensSpent() } : {}),
 			stopReason: "",
 		};
 		this.record = record;
@@ -105,7 +104,7 @@ export class LoopGoalRun {
 
 		// Start the loop that drives the iterations. Dynamic, so the model paces itself. Its first
 		// run fires now and, like every later wakeup, takes its text from `nextTickText`.
-		const started = this.loops.start({ interval: "", cron: "", cadence: "self-paced", prompt: LOOP_GOAL_SENTINEL, rounded: false, roundNote: "" }, { autonomous: false });
+		const started = this.loops.start({ interval: "", cron: "", cadence: "self-paced", prompt: LOOP_GOAL_SENTINEL, rounded: false, roundNote: "" }, { autonomous: input.autonomous });
 		if (!started.ok) {
 			// A loop could not start (max jobs / another dynamic loop): run gate-only.
 			this.host.notify(`loop-goal: ${started.error} The stop gate is still active.`, "warning");
@@ -121,7 +120,7 @@ export class LoopGoalRun {
 		record.updatedAt = this.now();
 		this.host.persist(record);
 		return this.loops.resolvePrompt(
-			{ prompt: LOOP_GOAL_SENTINEL, ticks: record.iteration },
+			{ prompt: LOOP_GOAL_SENTINEL, ticks: record.iteration, autonomous: record.autonomous },
 			{
 				condition: record.condition,
 				iteration: record.iteration,
@@ -202,7 +201,6 @@ export class LoopGoalRun {
 		if (score >= record.successScore && !gateMet) {
 			gateMet = (await this.gate.recheck()) ?? false;
 		}
-		const gate = this.gate.goal;
 		// A 0–4 score sits still through most of a long task, so a flat score is not a stall on its
 		// own: the turn must also have run no tool. Work without convergence ends at the iteration cap.
 		const progressed = record.lastScore === null || score > record.lastScore || activity !== record.lastActivity;
@@ -232,9 +230,12 @@ export class LoopGoalRun {
 			record.stalledTicks = 0;
 			this.host.persist(record);
 		}
-		if (record.tokenBudget && gate && gate.iterations >= record.tokenBudget) {
-			this.finish("exhausted", "token budget reached");
-			return;
+		if (record.tokenBudget) {
+			const spent = Math.max(0, this.host.tokensSpent() - (record.tokenBase ?? 0));
+			if (spent >= record.tokenBudget) {
+				this.finish("exhausted", `token budget reached (${spent} of ${record.tokenBudget} tokens)`);
+				return;
+			}
 		}
 		this.scheduleNext(reason);
 	}

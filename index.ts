@@ -4,16 +4,16 @@
 import * as fs from "node:fs";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import { loadConfig, configPath, stateDir, type LoopGoalConfig } from "./config.ts";
-import { handleLoopCommand, handleLoopGoalCommand, type CommandContext } from "./commands.ts";
+import { handleLoopGoalCommand, type CommandContext } from "./commands.ts";
 import { GoalController, type GoalHost, type StopEvent } from "./goal.ts";
 import { StdioGateway, defaultGatewayCommand, type GatewayTransport } from "./gateway.ts";
 import { JudgeClient } from "./judge.ts";
 import { LoopScheduler, type LoopHost } from "./loop.ts";
 import { LoopGoalRun, type LoopGoalHost } from "./loopgoal.ts";
-import { FINAL_REPORT_DELIVERED_ENTRY, FINAL_REPORT_ENTRY, GOAL_ENTRY, LOOP_GOAL_ENTRY, TICKER_ENTRY, projectGoal, projectLoopGoal, projectTicker, projectTodos, readTranscript, touchedFiles, undeliveredFinalReport, type BranchEntryLike } from "./state.ts";
+import { FINAL_REPORT_DELIVERED_ENTRY, FINAL_REPORT_ENTRY, GOAL_ENTRY, LOOP_GOAL_ENTRY, TICKER_ENTRY, projectGoal, projectLoopGoal, projectTicker, projectTodos, readTranscript, tokensSpent, touchedFiles, undeliveredFinalReport, type BranchEntryLike } from "./state.ts";
 import { runTicker, tickerCommitPrompt } from "./ticker.ts";
 import { renderChip } from "./ui.ts";
-import type { DecisionRecord, GoalRecord, LoopGoalRecord, LoopRecord, TickerRecord } from "./types.ts";
+import type { DecisionRecord, LoopGoalRecord, LoopRecord, TickerRecord } from "./types.ts";
 
 const STATUS_KEY = "loop-goal";
 const REPORT_TYPE = "omp-loop-goal.report";
@@ -103,7 +103,12 @@ export function registerLoopGoal(pi: ExtensionAPI, transport: GatewayTransport =
 	 * Set when we asked the model to arm native goal mode and no `goal_updated` has confirmed it.
 	 * Sending the instruction is not evidence the model acted on it: `goal` then reports no goal.
 	 */
-	let awaitGoalConfirm: { since: number; warned: boolean } | undefined;
+	let awaitGoalConfirm = false;
+	/**
+	 * True while the model's own `goal` tool call runs. A `goal_updated` that arrives then is the
+	 * worker's doing: it must not release the gate that judges the worker.
+	 */
+	let modelGoalCall = false;
 
 	const client = new JudgeClient(transport);
 
@@ -116,13 +121,13 @@ export function registerLoopGoal(pi: ExtensionAPI, transport: GatewayTransport =
 			try {
 				const active = pi.getActiveTools();
 				if (active.includes("goal")) {
-					awaitGoalConfirm = { since: Date.now(), warned: false };
+					awaitGoalConfirm = true;
 					return true;
 				}
 				// omp ships the goal tool inactive; goal mode cannot be armed without it.
 				await pi.setActiveTools([...active, "goal"]);
 				const ok = pi.getActiveTools().includes("goal");
-				if (ok) awaitGoalConfirm = { since: Date.now(), warned: false };
+				if (ok) awaitGoalConfirm = true;
 				return ok;
 			} catch (err) {
 				pi.logger?.debug?.(`loop-goal: cannot activate the goal tool: ${(err as Error)?.message}`);
@@ -216,6 +221,7 @@ export function registerLoopGoal(pi: ExtensionAPI, transport: GatewayTransport =
 			if (!spec) return false;
 			return pi.setModel(spec);
 		},
+		tokensSpent: () => tokensSpent(branchNow()),
 		stateFor: (record) => {
 			const branch = branchNow();
 			const transcript = readTranscript(branch);
@@ -285,7 +291,7 @@ export function registerLoopGoal(pi: ExtensionAPI, transport: GatewayTransport =
 			now: Date.now(),
 			...(goalRecord && goalRecord.status !== "cleared" ? { goal: { iterations: goalRecord.iterations, max: goalRecord.maxIterations, status: goalRecord.status } } : {}),
 			...(activeLoop ? { loop: { nextFireAt: activeLoop.nextFireAt, cadence: activeLoop.cadence, ticks: activeLoop.ticks } } : {}),
-			...(loopGoalRecord && loopGoalRecord.phase !== "idle" ? { loopGoal: { iteration: loopGoalRecord.iteration, max: loopGoalRecord.maxIterations, score: loopGoalRecord.lastScore, phase: loopGoalRecord.phase } } : {}),
+			...(loopGoalRecord ? { loopGoal: { iteration: loopGoalRecord.iteration, max: loopGoalRecord.maxIterations, score: loopGoalRecord.lastScore, phase: loopGoalRecord.phase } } : {}),
 		});
 		ctx.ui.setStatus(STATUS_KEY, chip);
 	}
@@ -311,15 +317,9 @@ export function registerLoopGoal(pi: ExtensionAPI, transport: GatewayTransport =
 					return { ok: true };
 				},
 			},
-			persistGoal: () => persistLoops(),
-			persistLoopGoal: (record) => {
-				loopGoalRecord = record;
-				pi.appendEntry(LOOP_GOAL_ENTRY, record);
-			},
 			sendVisible: (text) => sendVisible(text),
 			sendVisibleTurn: (text) => sendVisibleTurn(text),
 			sendHidden: (text) => sendHidden(text),
-			fireUser: (prompt) => fireTick(prompt),
 			notify: (text, level) => {
 				if (lastActive?.hasUI) lastActive.ui.notify(text, level ?? "info");
 			},
@@ -328,7 +328,6 @@ export function registerLoopGoal(pi: ExtensionAPI, transport: GatewayTransport =
 			sessionId: () => sessionId,
 			judgeUnavailable: () => goal.judgeUnavailable,
 			now: () => Date.now(),
-			recentDecisions: () => [],
 		};
 	}
 
@@ -386,6 +385,7 @@ export function registerLoopGoal(pi: ExtensionAPI, transport: GatewayTransport =
 			lastActive = ctx;
 			timerCtx = ctx;
 			loops.settle();
+			modelGoalCall = false;
 			checkGoalConfirm(ctx);
 			deliverPendingReport();
 			await runTickerPass(ctx);
@@ -399,9 +399,8 @@ export function registerLoopGoal(pi: ExtensionAPI, transport: GatewayTransport =
 	 * `goal_updated` means native goal mode is not running; say so instead of pretending.
 	 */
 	function checkGoalConfirm(ctx: ExtensionContext): void {
-		const pending = awaitGoalConfirm;
-		if (!pending || pending.warned) return;
-		awaitGoalConfirm = undefined;
+		if (!awaitGoalConfirm) return;
+		awaitGoalConfirm = false;
 		if (!goal.goal || ctx.agent?.kind !== "main") return;
 		if (ctx.hasUI) ctx.ui.notify("loop-goal: omp did not report an active native goal; the judge stop gate is enforcing the condition on its own.", "warning");
 	}
@@ -424,15 +423,26 @@ export function registerLoopGoal(pi: ExtensionAPI, transport: GatewayTransport =
 		client.close();
 	});
 
+	pi.on("tool_call", (event, ctx) => {
+		if (ctx.agent?.kind === "main" && event.toolName === "goal") modelGoalCall = true;
+	});
+
+	pi.on("tool_result", (event, ctx) => {
+		if (ctx.agent?.kind === "main" && event.toolName === "goal") modelGoalCall = false;
+	});
+
 	pi.on("goal_updated", (event, ctx) => {
 		try {
 			if (ctx.agent?.kind !== "main") return;
 			const payload = event as unknown as { goal?: { status?: string; objective?: string } | null };
 			const status = payload.goal?.status;
-			if (payload.goal) awaitGoalConfirm = undefined;
+			if (payload.goal) awaitGoalConfirm = false;
 			const own = goal.goal;
-			// The user dropped the native goal: release our gate so it cannot trap the session.
-			if (!payload.goal && own && own.status === "active") {
+			if (!payload.goal && own && own.status === "active" && modelGoalCall) {
+				// The worker dropped the native goal itself. Only the user may release the gate.
+				if (ctx.hasUI) ctx.ui.notify("loop-goal: the model dropped the native goal; the stop gate still enforces the condition. Use /loop-goal stop to release it.", "warning");
+			} else if (!payload.goal && own && own.status === "active") {
+				// The user dropped the native goal: release our gate so it cannot trap the session.
 				goal.clear();
 				if (loopGoalRecord?.phase === "running") run.stop("the goal was dropped");
 				updateStatus();

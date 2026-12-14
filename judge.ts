@@ -3,7 +3,7 @@
 
 import type { GatewayTransport } from "./gateway.ts";
 import { GatewayUnavailableError } from "./gateway.ts";
-import { JUDGE_STATE_PREAMBLE, Q } from "./prompts.ts";
+import { JUDGE_STATE_PREAMBLE } from "./prompts.ts";
 import { isRecord } from "./textutil.ts";
 import type { JudgeAnswer, JudgeResponse, JudgeState, Question, Questions } from "./types.ts";
 
@@ -36,7 +36,7 @@ export interface JudgeResult {
 	latencyMs: number;
 }
 
-/** The judge client: one request per call, single-flight per (selector, state, questions). */
+/** The judge client: one gateway request per call, skipped while the gateway is in backoff. */
 export class JudgeClient {
 	private backoffUntil = 0;
 	private backoffReason = "";
@@ -111,19 +111,6 @@ export class JudgeClient {
 			model: res.model,
 			latencyMs: res.latencyMs,
 		};
-	}
-
-	async judgeChoice(
-		state: JudgeState,
-		name: string,
-		question: Question,
-		opts: JudgeOptions,
-		signal?: AbortSignal,
-	): Promise<{ choice: string; confidence: number; model?: string; latencyMs: number }> {
-		const res = await this.ask(state, { [name]: question }, opts, signal);
-		const answer = res.answers[name];
-		if (!answer || answer.type !== "choice") throw new JudgeError("invalid", `judge returned no choice answer for "${name}"`);
-		return { choice: answer.choice, confidence: answer.confidence, model: res.model, latencyMs: res.latencyMs };
 	}
 
 	/** Score answer normalized to the question's own 0..N level ladder. */
@@ -211,8 +198,6 @@ export function parseJudgeResponse(payload: unknown, questions: Questions): Judg
 		if (!isRecord(raw)) continue;
 		if (question.type === "noul" && isProb(raw.noul)) {
 			answers[id] = { type: "noul", noul: raw.noul, confidence: isProb(raw.confidence) ? raw.confidence : raw.noul };
-		} else if (question.type === "choice" && typeof raw.choice === "string" && raw.choice in question.criteria) {
-			answers[id] = { type: "choice", choice: raw.choice, confidence: isProb(raw.confidence) ? raw.confidence : 0.5 };
 		} else if (question.type === "score" && isFiniteNumber(raw.score)) {
 			answers[id] = {
 				type: "score",
@@ -225,5 +210,3 @@ export function parseJudgeResponse(payload: unknown, questions: Questions): Judg
 	if (Object.keys(answers).length === 0) throw new JudgeError("invalid", "judge response contained no usable answer");
 	return { answers, model: typeof payload.model === "string" ? payload.model : undefined };
 }
-
-export { Q };
