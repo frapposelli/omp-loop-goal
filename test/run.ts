@@ -1440,6 +1440,7 @@ function commandHarness() {
 		},
 		sendVisible: (t) => sent.push(t),
 		sendVisibleTurn: (t) => sent.push(t),
+		canWake: () => true,
 		endNativeGoal: () => {},
 		notify: () => {},
 		updateStatus: () => {},
@@ -1761,6 +1762,13 @@ test("on an ACP client work starts inside the prompt that asked for it, and a sc
 	s.turn.running = false;
 	[...s.timers].find((t) => t.ms >= 1000)!.fn();
 	assert.equal(s.prompts.length, 2);
+
+	// A repeating loop would run once and then claim a schedule nothing can keep.
+	await s.cmd("stop");
+	await s.cmd("loop 5m check the deploy");
+	assert.match(s.prompts[2], /^check the deploy\n\n\(This was asked for as a repeating loop, but this session cannot be woken/);
+	await s.cmd("loop list");
+	assert.equal(s.sent.at(-1)?.content, "No loop is scheduled in this session.");
 	await s.shutdown();
 });
 test("a message raised while a turn runs waits for the session to go idle, and starts no turn", async () => {

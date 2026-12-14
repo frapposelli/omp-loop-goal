@@ -308,10 +308,12 @@ started on when it ends.
 
 Print mode exits when its one turn ends, and an ACP client runs the agent only inside a prompt it
 sent, so neither can be woken by a timer. There the gate refuses a scheduled wait and tells the
-model to keep working, which keeps the whole run inside the one turn; `/loop-goal loop` schedules
-never fire again in print mode and wait for the client's next prompt under ACP. On an ACP client
-the work a command starts is submitted as that prompt's own input, so the client sees it and gets
-its answer when the work is done.
+model to keep working, which keeps the whole run inside the one turn. `/loop-goal loop` runs its
+prompt once there and starts no loop, and the model is asked to say so. On an ACP client the work
+a command starts is submitted as that prompt's own input, so the client sees it and gets its
+answer when the work is done.
+
+Status lines and reports are shown and saved but kept out of the model's context.
 
 ## Tests
 

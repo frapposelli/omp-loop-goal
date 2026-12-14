@@ -18,6 +18,8 @@ export interface CommandContext {
 	loopGoal: { get(): LoopGoalRecord | undefined; stop(reason: string): void; start(input: string, opts: { autonomous: boolean; maxIterations: number; budget: number | undefined }): { ok: true } | { ok: false; error: string } };
 	sendVisible(text: string): void;
 	sendVisibleTurn(text: string): void;
+	/** False where no timer can start a turn (print mode, an ACP client): nothing scheduled would ever run. */
+	canWake(): boolean;
 	/** Move omp's own goal mode along with the gate; a no-op when none is running. */
 	endNativeGoal(action: NativeGoalAction): void;
 	notify(text: string, level?: "info" | "warning" | "error"): void;
@@ -258,6 +260,12 @@ export async function handleLoopCommand(args: string | undefined, ctx: CommandCo
 	}
 	const parsed = parseLoop(raw);
 	if (!parsed) return "Usage: /loop [interval] <prompt>";
+	// A loop that cannot be woken would run once and then sit there claiming to be scheduled. Run
+	// the prompt once and say so; the model is told too, since some hosts show only its reply.
+	if (!ctx.canWake()) {
+		ctx.sendVisibleTurn(`${parsed.prompt}\n\n(This was asked for as a repeating loop, but this session cannot be woken on a schedule: it runs once and will not repeat. Say so in your reply.)`);
+		return "This session cannot be woken on a schedule: the prompt runs once and no loop was started.";
+	}
 	const started = ctx.loops.start(parsed, { autonomous: ctx.cfg.loop.autonomous });
 	if (!started.ok) return started.error;
 	const lines = [`Loop started: ${parsed.cron ? `${parsed.cadence} (cron ${parsed.cron})` : "self-paced"}`];

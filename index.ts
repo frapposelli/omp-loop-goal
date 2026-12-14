@@ -261,7 +261,7 @@ export function registerLoopGoal(pi: ExtensionAPI, transport: GatewayTransport =
 				(err: unknown) => pi.logger?.debug?.(`loop-goal: restoring the model: ${(err as Error)?.message}`),
 			);
 		},
-		canWake: () => !printing() && !promptBound(),
+		canWake,
 		tokensSpent: () => tokensSpent(branchNow()),
 		stateFor: (record) => {
 			const branch = branchNow();
@@ -306,6 +306,11 @@ export function registerLoopGoal(pi: ExtensionAPI, transport: GatewayTransport =
 		return ctx?.mode === "rpc" && ctx.hasUI && ctx.ui.supportsEditor === false;
 	}
 
+	/** Whether a timer can start a turn here. Not in print mode, and not for an ACP client. */
+	function canWake(): boolean {
+		return !printing() && !promptBound();
+	}
+
 	/**
 	 * Start a turn with `text`. From a command on a prompt-bound host it goes in as the prompt's
 	 * own input, so the work runs, and is shown, inside the prompt that asked for it.
@@ -338,7 +343,9 @@ export function registerLoopGoal(pi: ExtensionAPI, transport: GatewayTransport =
 		}
 		if (isIdle()) {
 			for (const message of outbox.splice(0)) {
-				pi.sendMessage({ customType: REPORT_TYPE, content: message.text, display: true }, { deliverAs: "followUp", triggerTurn: false });
+				// Shown and saved, never sent to the model: a status line is for the reader, and a row
+				// the model can see is one it may answer, which starts a turn nobody asked for.
+				pi.sendMessage({ customType: REPORT_TYPE, content: message.text, display: true, excludeFromContext: true }, { deliverAs: "followUp", triggerTurn: false });
 				// Once shown, a report must never be replayed by a later session start.
 				if (message.reportId) pi.appendEntry(FINAL_REPORT_DELIVERED_ENTRY, { ref: message.reportId, ts: Date.now() });
 			}
@@ -477,6 +484,7 @@ export function registerLoopGoal(pi: ExtensionAPI, transport: GatewayTransport =
 			},
 			sendVisible: (text) => sendVisible(text),
 			sendVisibleTurn: (text) => sendVisibleTurn(text),
+			canWake,
 			endNativeGoal: (action) => endNativeGoal(action),
 			notify: (text, level) => {
 				notify(text, level);
@@ -653,7 +661,6 @@ export function registerLoopGoal(pi: ExtensionAPI, transport: GatewayTransport =
 			inCommand = true;
 			try {
 				const text = await handleLoopGoalCommand(typeof args === "string" ? args : "", commandContext());
-				if (printing() && loops.active.length) notify("loop-goal: print mode exits when this turn ends, so scheduled runs will not fire. Resume the session interactively to keep the loop going.", "warning");
 				if (!text) return;
 				// A command's answer is feedback for whoever typed it, wanted now. In print mode it
 				// is the output (stderr when the command started a turn, whose answer owns stdout).
