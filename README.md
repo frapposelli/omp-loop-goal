@@ -24,7 +24,7 @@ OMP discovers extensions from `~/.omp/agent/extensions/`. Clone anywhere and lin
 a symlinked extension directory is discovered the same as a real one:
 
 ```sh
-git clone git@github.com:frapposelli/omp-loop-goal.git ~/src/omp-loop-goal
+git clone https://github.com/frapposelli/omp-loop-goal.git ~/src/omp-loop-goal
 ln -s ~/src/omp-loop-goal ~/.omp/agent/extensions/loop-goal
 ```
 
@@ -32,7 +32,7 @@ To replace an existing copied (non-git) install, move it aside first so the clon
 
 ```sh
 mv ~/.omp/agent/extensions/loop-goal ~/.omp/agent/extensions/loop-goal.bak
-git clone git@github.com:frapposelli/omp-loop-goal.git ~/.omp/agent/extensions/loop-goal
+git clone https://github.com/frapposelli/omp-loop-goal.git ~/.omp/agent/extensions/loop-goal
 ```
 
 An existing checkout of this repo just needs `git pull`.
