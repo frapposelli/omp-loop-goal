@@ -129,7 +129,6 @@ function fakeLoopHost() {
 	const host: LoopHost = {
 		fire: (prompt) => fired.push(prompt),
 		sendVisible: (t) => visible.push(t),
-		persistReport: (t) => visible.push(t),
 		notify: () => {},
 		updateStatus: () => {},
 		persist: (r) => persisted.set(r.id, r),
@@ -268,13 +267,27 @@ test("todos project from the last committed todo result, ignoring views and erro
 test("transcript and touched files come from the branch", () => {
 	const branch: BranchEntryLike[] = [
 		msg("user", "please fix it"),
-		msg("assistant", "done", { content: [{ type: "text", text: "done" }, { type: "toolCall", input: { path: "src/a.ts" } }] }),
+		msg("assistant", "done", { content: [{ type: "text", text: "done" }, { type: "toolCall", name: "write", arguments: { path: "src/a.ts" } }] }),
 		{ type: "message", message: { role: "toolResult" } },
 	];
 	const t = readTranscript(branch);
 	assert.deepEqual(t.messages.map((m) => m.role), ["user", "assistant", "tool"]);
 	assert.equal(t.toolCount, 2);
 	assert.deepEqual(touchedFiles(branch), ["src/a.ts"]);
+});
+test("touched files come from write and edit calls in every edit payload form, not from reads", () => {
+	const call = (name: string, args: Record<string, unknown>) => msg("assistant", "", { content: [{ type: "toolCall", name, arguments: args }] });
+	const branch: BranchEntryLike[] = [
+		call("read", { path: "README.md" }),
+		call("write", { path: "src/new.ts", content: "x" }),
+		call("edit", { input: "@@:open src/a.ts\n@@:find\nold\n@@:rep\nnew\n@@:open src/b.ts\n@@:find\nx\n@@:rep\n" }),
+		call("edit", { input: "[src/c.ts#1a2b]\nreplace 3\n" }),
+		call("edit", { input: "*** Begin Patch\n*** Update File: src/d.ts\n@@\n-a\n+b\n*** End Patch" }),
+		call("edit", { path: "src/e.ts", old_string: "a", new_string: "b" }),
+		call("bash", { command: "echo '@@:open not/a/file' > /dev/null" }),
+		call("write", { path: "src/a.ts", content: "again" }),
+	];
+	assert.deepEqual(touchedFiles(branch), ["src/new.ts", "src/b.ts", "src/c.ts", "src/d.ts", "src/e.ts", "src/a.ts"]);
 });
 
 test("a final report is delivered once, not on every session start", () => {
@@ -680,14 +693,14 @@ function loopGoalHarness(over: unknown = {}) {
 	const work = { activity: 0 };
 	const runHost: LoopGoalHost = {
 		sendVisible: (t) => visible.push(t),
-		persistReport: (t) => visible.push(t),
+		report: (t) => visible.push(t),
 		notify: () => {},
 		updateStatus: () => {},
 		persist: (r) => {
 			record = r;
 			persisted.push(r as unknown as Record<string, unknown>);
 		},
-		scheduleTick: (delay, reason) => loops.schedule({ delaySeconds: delay, reason, prompt: LOOP_GOAL_SENTINEL }).ok,
+		scheduleTick: (delay, reason) => loops.schedule({ delaySeconds: delay, reason, prompt: LOOP_GOAL_SENTINEL, fallback: true }).ok,
 		stopLoops: (reason) => loops.stopAll(reason),
 		fireTick: (prompt) => fired.push(prompt),
 		escalate: async (tier) => {
@@ -819,6 +832,19 @@ test("a scheduled wakeup carries the condition and counts as the next iteration"
 	assert.match(h.fired[1], /Iteration 2\/5\. Last verifier score: 1\/4/);
 	assert.equal(h.record?.iteration, 2);
 });
+test("a wakeup the model scheduled survives the end-of-turn default; a turn that schedules none gets the default", async () => {
+	const h = loopGoalHarness();
+	await h.run.start({ condition: "tests pass", autonomous: false, maxIterations: 5 });
+	h.loops.schedule({ delaySeconds: 90, reason: "waiting for CI" });
+	await scoreTick(h, 0.25);
+	assert.equal(h.loops.dynamicLoop()?.nextFireAt, 90_000);
+	assert.equal(h.loops.dynamicLoop()?.delayReason, "waiting for CI");
+	h.loops.settle();
+
+	// The gate forces another turn; this one ends without a `loop_schedule` call.
+	await scoreTick(h, 0.25);
+	assert.equal(h.loops.dynamicLoop()?.nextFireAt, h.cfg.loop.defaultDelaySeconds * 1000);
+});
 test("wakeups alone reach the iteration cap", async () => {
 	const h = loopGoalHarness();
 	await h.run.start({ condition: "never", autonomous: false, maxIterations: 2 });
@@ -943,7 +969,7 @@ test("the iteration cap stops the run with a reason", async () => {
 	await pending;
 	assert.equal(h.record?.phase, "exhausted");
 	assert.match(h.record?.stopReason ?? "", /iteration cap/);
-	assert.ok(h.visible.some((t) => t.includes("Loop goal stopped (exhausted)")));
+	assert.equal(h.visible.filter((t) => t.includes("Loop goal stopped (exhausted)")).length, 1, "one report per outcome");
 });
 test("repeated stalls escalate through the configured tiers before giving up", async () => {
 	const h = loopGoalHarness({ loopGoal: { tiers: ["@slow"], escalateAfterStalledTicks: 1 } });
@@ -1202,7 +1228,7 @@ test("the status report renders goal, loops and ticker sections", () => {
 
 // ── entry wiring ──────────────────────────────────────────────────────────────────────────
 /** A host just real enough to drive `index.ts`: events, the command, the message log, the journal. */
-function fakeSession(sessionId: string, journal: BranchEntryLike[] = []) {
+function fakeSession(sessionId: string, journal: BranchEntryLike[] = [], gw: GatewayTransport = fakeGateway()) {
 	const handlers: Record<string, (event: unknown, ctx: unknown) => unknown> = {};
 	const sent: Array<{ content: string; triggerTurn: boolean }> = [];
 	const timers = new Set<object>();
@@ -1233,12 +1259,14 @@ function fakeSession(sessionId: string, journal: BranchEntryLike[] = []) {
 		},
 		clearTimer: (handle: object) => void timers.delete(handle),
 	};
-	registerLoopGoal(pi as never);
+	registerLoopGoal(pi as never, gw);
 	return {
 		sent,
 		journal,
 		timers,
 		start: () => handlers.session_start({}, ctx),
+		stop: () => handlers.session_stop({ signal: new AbortController().signal, messages: [], last_assistant_message: { content: "done", stopReason: "stop" } }, ctx),
+		agentEnd: () => handlers.agent_end({}, ctx),
 		shutdown: () => handlers.session_shutdown({}, ctx),
 		cmd: (args: string) => command!.handler(args, ctx),
 		run: () => projectLoopGoal(journal),
@@ -1271,6 +1299,61 @@ test("resuming a session keeps its loop-goal run running, with its loop armed", 
 	assert.equal(resumed.timers.size, 1, "the persisted wakeup is armed again");
 	await first.shutdown();
 	await resumed.shutdown();
+});
+
+test("a final report reaches the transcript exactly once, whichever path ends the run", async () => {
+	const reports = (s: { sent: Array<{ content: string }> }) => s.sent.filter((m) => /^Loop goal (stopped|reached)/.test(m.content)).length;
+
+	// Ended by a command: no stop is in flight, so the report is shown at once and never again.
+	const stopped = fakeSession("wire-report-stop");
+	await stopped.start();
+	await stopped.cmd("fix the build");
+	await stopped.cmd("stop");
+	assert.equal(reports(stopped), 1);
+	await stopped.agentEnd();
+	assert.equal(reports(stopped), 1);
+	await stopped.shutdown();
+
+	// Ended inside `session_stop`: held until the stop settles, then shown once.
+	const gw = fakeGateway();
+	const verified = fakeSession("wire-report-verified", [], gw);
+	await verified.start();
+	await verified.cmd("fix the build");
+	const stopping = verified.stop();
+	await flush();
+	gw.respond(answers({ [Q.score]: scoreAnswer(1) }));
+	await flush();
+	gw.respond(answers({ [Q.gate]: boolAnswer(0.97) }));
+	assert.equal(await stopping, undefined, "a verified run lets the session stop");
+	assert.equal(verified.run()?.phase, "succeeded");
+	assert.equal(reports(verified), 0, "nothing visible is sent from inside the stop hook");
+	await verified.agentEnd();
+	await verified.agentEnd();
+	assert.equal(reports(verified), 1);
+	await verified.shutdown();
+
+	const later = fakeSession("wire-report-verified", verified.journal);
+	await later.start();
+	await later.agentEnd();
+	assert.equal(reports(later), 0, "a delivered report is not replayed by a later session");
+	await later.shutdown();
+});
+test("each session persists its own loops; one session's writes never drop another's", async () => {
+	const a = fakeSession("wire-loops-a");
+	const b = fakeSession("wire-loops-b");
+	await a.start();
+	await b.start();
+	await a.cmd("loop 5m check the deploy");
+	await b.cmd("loop 10m babysit prs");
+	await b.cmd("loop stop");
+
+	const resumedA = fakeSession("wire-loops-a");
+	await resumedA.start();
+	assert.equal(resumedA.timers.size, 1, "session a's loop survived session b starting and stopping its own");
+	const resumedB = fakeSession("wire-loops-b");
+	await resumedB.start();
+	assert.equal(resumedB.timers.size, 0, "a stopped loop stays stopped");
+	for (const s of [a, b, resumedA, resumedB]) await s.shutdown();
 });
 
 // ── runner ────────────────────────────────────────────────────────────────────────────────

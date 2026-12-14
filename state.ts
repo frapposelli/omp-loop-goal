@@ -53,10 +53,10 @@ export function judgeMessage(message: MessageLike | undefined): { role: string; 
 	const parts: string[] = [];
 	for (const block of content) {
 		if (!block || typeof block !== "object") continue;
-		const b = block as { type?: string; text?: unknown; name?: unknown; arguments?: unknown; input?: unknown };
+		const b = block as { type?: string; text?: unknown; name?: unknown; arguments?: unknown };
 		if (b.type === "text" && typeof b.text === "string") parts.push(b.text);
 		else if (b.type === "toolCall" && role === "assistant") {
-			const args = JSON.stringify(b.arguments ?? b.input ?? {}) ?? "{}";
+			const args = JSON.stringify(b.arguments ?? {}) ?? "{}";
 			parts.push(`[tool call: ${typeof b.name === "string" && b.name ? b.name : "unknown"}] ${args.length > TOOL_ARGS_CHARS ? `${args.slice(0, TOOL_ARGS_CHARS)}…` : args}`);
 		}
 	}
@@ -195,19 +195,37 @@ export function openTodoItems(phases: readonly TodoPhase[]): Array<{ key: string
 	return out;
 }
 
-/** Files the transcript says were touched (write/edit `path` args), deduped, newest last. */
+/**
+ * File headers of the `edit` tool's patch payloads, one per edit mode that carries its targets in
+ * `input`: `@@:open path`, `[path#TAG]`, and `*** Update|Add|Delete File: path`.
+ */
+const EDIT_TARGET = /^(?:@@:open[ \t]+(.+)|\[([^\]#]+)#[^\]]*\]|\*\*\* (?:Update|Add|Delete) File:[ \t]*(.+))$/gm;
+
+/**
+ * Files the `write` and `edit` calls in the transcript name, deduped, most recently touched last.
+ * Files changed any other way (shell commands, other tools) are not seen.
+ */
 export function touchedFiles(branch: readonly BranchEntryLike[] | undefined): string[] {
 	const seen = new Set<string>();
+	const touch = (raw: string) => {
+		const file = raw.trim();
+		if (!file) return;
+		seen.delete(file);
+		seen.add(file);
+	};
 	for (const entry of branch ?? []) {
-		if (entry?.type !== "message" || !entry.message) continue;
+		if (entry?.type !== "message" || entry.message?.role !== "assistant") continue;
 		const content = entry.message.content;
 		if (!Array.isArray(content)) continue;
 		for (const block of content) {
 			if (!block || typeof block !== "object") continue;
-			const b = block as { type?: string; input?: unknown };
-			if (b.type !== "toolCall" || !b.input || typeof b.input !== "object") continue;
-			const input = b.input as { path?: unknown };
-			if (typeof input.path === "string" && input.path.trim()) seen.add(input.path.trim());
+			const b = block as { type?: string; name?: unknown; arguments?: unknown };
+			if (b.type !== "toolCall" || (b.name !== "write" && b.name !== "edit") || !b.arguments || typeof b.arguments !== "object") continue;
+			const args = b.arguments as { path?: unknown; input?: unknown };
+			if (typeof args.path === "string") touch(args.path);
+			else if (b.name === "edit" && typeof args.input === "string") {
+				for (const match of args.input.matchAll(EDIT_TARGET)) touch(match[1] ?? match[2] ?? match[3]);
+			}
 		}
 	}
 	return [...seen];

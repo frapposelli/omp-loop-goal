@@ -204,8 +204,15 @@ overrides the path; `OMP_LOOP_GOAL_STATE` overrides the state directory
   characters count double) so the limit tracks what the user sees.
 - **Attempt cap** — the gate stops blocking after `goal.maxIterations` and says so, instead of
   looping forever.
-- **Reports are delivered exactly once.** A report produced during a final stop is journaled and
-  shown on the next turn, with a marker so a later session start cannot replay an old success.
+- **Reports are delivered exactly once.** A run that ends outside a stop (a command, the model's
+  own `loop_schedule({stop:true})`) reports at once. A report produced during a final stop is
+  journaled and shown when that stop settles, with a marker so a later session start cannot replay
+  an old success.
+- **The model's pacing wins.** A `/loop-goal` turn that calls `loop_schedule` keeps the delay it
+  chose; a turn that ends without scheduling is re-armed at `loop.defaultDelaySeconds`.
+- **Loops are persisted per session**, in `loops/<session-id>.json` under the state directory, so
+  concurrent sessions never overwrite each other's schedules. Files untouched for longer than
+  `loop.expiryDays` are removed at session start.
 - **Abandoned runs self-heal.** A run restored as `running` whose loop no longer exists is marked
   stopped, so status never describes work that is not happening. A resumed session whose loop is
   still persisted keeps running.
@@ -232,12 +239,12 @@ injected.
 BUN_BE_BUN=1 omp test/run.ts     # using the omp binary as Bun
 ```
 
-82 tests: config merge/validation, branch projection, prompt sentinels and caps, all documented
+86 tests: config merge/validation, branch projection, prompt sentinels and caps, all documented
 `/loop` parsing examples and cron rounding, cron evaluation, judge parsing/timeout/HTTP/backoff, gate
 transitions (met, not-met, impossible, fail-open, capped), scheduler behaviour (arming, clamping,
 keepalive, restore), the combined run (success, feedback, cap, stall, escalation, wakeups), model-stop
 finalization, report exactly-once delivery, the ticker's debounce, and the entry wiring (which
-messages start a turn, resume).
+messages start a turn, resume, report delivery, per-session loop files).
 
 ## Layout
 

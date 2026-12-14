@@ -261,6 +261,8 @@ export class LoopScheduler {
 	private readonly pending = new Set<string>();
 	/** Loops the model explicitly stopped this turn (never blocked afterwards). */
 	private readonly stoppedByModel = new Set<string>();
+	/** Dynamic loops whose next wakeup the model chose itself during the current turn. */
+	private readonly paced = new Set<string>();
 	/** Text of the next `/loop-goal` tick, owned by the run; `undefined` when no run is active. */
 	private loopGoalTick: (() => string | undefined) | undefined;
 
@@ -417,11 +419,14 @@ export class LoopScheduler {
 
 	/**
 	 * `loop_schedule` from the model: arm the next wakeup, or stop the loop.
-	 * `delaySeconds` is clamped to the configured window.
+	 * `delaySeconds` is clamped to the configured window. With `fallback`, the call is the
+	 * extension's own end-of-turn default and yields to a wakeup the model chose in that turn.
 	 */
-	schedule(opts: { delaySeconds?: number; reason?: string; prompt?: string; stop?: boolean; noop?: boolean; loopId?: string }): { ok: boolean; text: string } {
+	schedule(opts: { delaySeconds?: number; reason?: string; prompt?: string; stop?: boolean; noop?: boolean; loopId?: string; fallback?: boolean }): { ok: boolean; text: string } {
 		const record = (opts.loopId ? this.loops.get(opts.loopId) : undefined) ?? this.dynamicLoop();
 		if (!record) return { ok: false, text: "No self-paced loop is active in this session; nothing was scheduled." };
+		if (opts.fallback && this.paced.delete(record.id) && record.nextFireAt > this.now())
+			return { ok: true, text: `Kept the wakeup the model scheduled: ${record.delayReason}` };
 		if (opts.stop) {
 			this.stoppedByModel.add(record.id);
 			this.stop(record.id, "the model reported its work finished");
@@ -435,6 +440,7 @@ export class LoopScheduler {
 		const reason = typeof opts.reason === "string" ? opts.reason.trim() : "";
 		if (!reason) return { ok: false, text: "loop_schedule needs a one-sentence `reason` for the chosen delay." };
 		if (record.kind === "fixed") return { ok: false, text: "This loop is on a fixed interval; its schedule is not model-controlled." };
+		if (!opts.fallback) this.paced.add(record.id);
 		record.delaySeconds = delay;
 		record.delayReason = reason;
 		record.noopStreak = opts.noop ? record.noopStreak + 1 : 0;
@@ -450,6 +456,7 @@ export class LoopScheduler {
 
 	/** A turn ended: a pending dynamic tick has now had its chance to schedule. */
 	settle(): void {
+		this.paced.clear();
 		for (const id of [...this.pending]) {
 			const record = this.loops.get(id);
 			if (!record || record.nextFireAt > 0) this.pending.delete(id);
@@ -480,6 +487,7 @@ export class LoopScheduler {
 			this.timers.delete(id);
 		}
 		this.pending.delete(id);
+		this.paced.delete(id);
 		this.loops.delete(id);
 		const stopped: LoopRecord = { ...record, nextFireAt: 0, stoppedAt: this.now(), stopReason: reason };
 		this.host.drop(stopped);

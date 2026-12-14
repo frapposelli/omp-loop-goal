@@ -6,7 +6,7 @@ import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import { loadConfig, configPath, stateDir, type LoopGoalConfig } from "./config.ts";
 import { handleLoopCommand, handleLoopGoalCommand, type CommandContext } from "./commands.ts";
 import { GoalController, type GoalHost, type StopEvent } from "./goal.ts";
-import { StdioGateway, defaultGatewayCommand } from "./gateway.ts";
+import { StdioGateway, defaultGatewayCommand, type GatewayTransport } from "./gateway.ts";
 import { JudgeClient } from "./judge.ts";
 import { LoopScheduler, type LoopHost } from "./loop.ts";
 import { LoopGoalRun, type LoopGoalHost } from "./loopgoal.ts";
@@ -17,28 +17,52 @@ import type { DecisionRecord, GoalRecord, LoopGoalRecord, LoopRecord, TickerReco
 
 const STATUS_KEY = "loop-goal";
 const REPORT_TYPE = "omp-loop-goal.report";
-const LOOP_FILE = "loops.json";
+const LOOPS_DIR = "loops";
 const DECISIONS_FILE = "decisions.jsonl";
 
-/** Persisted scheduled loops (the timer graph is rebuilt from this on session start). */
-function readLoops(dir: string): LoopRecord[] {
+/**
+ * One file per session. A file shared by every session is rewritten by whichever persists last,
+ * with only its own loops; a session's own file has a single writer.
+ */
+function loopsFile(dir: string, sessionId: string): string {
+	return `${dir}/${LOOPS_DIR}/${sessionId.replace(/[^A-Za-z0-9._-]/g, "_") || "unsaved"}.json`;
+}
+
+/** A session's persisted loops (the timer graph is rebuilt from this on session start). */
+function readLoops(file: string): LoopRecord[] {
 	try {
-		const parsed: unknown = JSON.parse(fs.readFileSync(`${dir}/${LOOP_FILE}`, "utf8"));
+		const parsed: unknown = JSON.parse(fs.readFileSync(file, "utf8"));
 		return Array.isArray(parsed) ? (parsed as LoopRecord[]).filter((r) => r && typeof r.id === "string") : [];
 	} catch {
 		return [];
 	}
 }
 
-function writeLoops(dir: string, records: readonly LoopRecord[]): void {
+function writeLoops(file: string, records: readonly LoopRecord[]): void {
 	try {
-		fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-		const file = `${dir}/${LOOP_FILE}`;
+		if (!records.length) {
+			fs.rmSync(file, { force: true });
+			return;
+		}
+		fs.mkdirSync(file.slice(0, file.lastIndexOf("/")), { recursive: true, mode: 0o700 });
 		const tmp = `${file}.${process.pid}.tmp`;
 		fs.writeFileSync(tmp, `${JSON.stringify(records, null, 2)}\n`, { mode: 0o600 });
 		fs.renameSync(tmp, file);
 	} catch {
 		// Persistence is best-effort: a read-only state dir must not break the session.
+	}
+}
+
+/** Drop loop files no session has written for longer than any loop in them can live. */
+function pruneLoops(dir: string, maxAgeMs: number): void {
+	try {
+		const cutoff = Date.now() - maxAgeMs;
+		for (const name of fs.readdirSync(`${dir}/${LOOPS_DIR}`)) {
+			const file = `${dir}/${LOOPS_DIR}/${name}`;
+			if (fs.statSync(file).mtimeMs < cutoff) fs.rmSync(file, { force: true });
+		}
+	} catch {
+		// Nothing persisted yet, or not ours to clean.
 	}
 }
 
@@ -56,7 +80,8 @@ export default async function loopGoal(pi: ExtensionAPI): Promise<void> {
 	registerLoopGoal(pi);
 }
 
-export function registerLoopGoal(pi: ExtensionAPI): void {
+/** `transport` is the judge seam: tests pass their own, a session spawns `omp auth-gateway`. */
+export function registerLoopGoal(pi: ExtensionAPI, transport: GatewayTransport = new StdioGateway(defaultGatewayCommand())): void {
 	const loaded = loadConfig(configPath());
 	if (!loaded.config.enabled) return;
 
@@ -67,7 +92,8 @@ export function registerLoopGoal(pi: ExtensionAPI): void {
 	let timerCtx: ExtensionContext | undefined;
 	const timers = new Set<unknown>();
 	let lastActive: ExtensionContext | undefined;
-	/** A report journalled during a final stop, delivered on the next turn. */
+	/** True while the `session_stop` handler runs: a visible message sent then is dropped by the host. */
+	let stopping = false;
 	/**
 	 * Reports owed to the transcript, oldest first. A single slot dropped a superseded report
 	 * without ever marking it delivered, so it would resurface on a later session start.
@@ -79,8 +105,7 @@ export function registerLoopGoal(pi: ExtensionAPI): void {
 	 */
 	let awaitGoalConfirm: { since: number; warned: boolean } | undefined;
 
-	const gateway = new StdioGateway(defaultGatewayCommand());
-	const client = new JudgeClient(gateway);
+	const client = new JudgeClient(transport);
 
 	const goalHost: GoalHost = {
 		sendHidden: (text) => sendHidden(text),
@@ -163,10 +188,12 @@ export function registerLoopGoal(pi: ExtensionAPI): void {
 
 	const loopGoalHost: LoopGoalHost = {
 		sendVisible: (text) => sendVisible(text),
-		persistReport: (text) => {
+		report: (text) => {
 			const id = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 7)}`;
 			pi.appendEntry(FINAL_REPORT_ENTRY, { id, text, ts: Date.now() });
 			pendingReports.push({ id, text });
+			// Outside a stop nothing drops the message, and no `agent_end` may follow to deliver it.
+			if (!stopping) deliverPendingReport();
 		},
 		notify: (text, level) => {
 			if (lastActive?.hasUI) lastActive.ui.notify(text, level ?? "info");
@@ -177,7 +204,7 @@ export function registerLoopGoal(pi: ExtensionAPI): void {
 			pi.appendEntry(LOOP_GOAL_ENTRY, record);
 		},
 		scheduleTick: (delaySeconds, reason, prompt) => {
-			const result = loops.schedule({ delaySeconds, reason, prompt });
+			const result = loops.schedule({ delaySeconds, reason, prompt, fallback: true });
 			if (!result.ok && lastActive?.hasUI) lastActive.ui.notify(`loop-goal: ${result.text}`, "warning");
 			return result.ok;
 		},
@@ -246,7 +273,7 @@ export function registerLoopGoal(pi: ExtensionAPI): void {
 	}
 
 	function persistLoops(): void {
-		writeLoops(loaded.stateDir, loops.active);
+		writeLoops(loopsFile(loaded.stateDir, sessionId), loops.active);
 	}
 
 	function updateStatus(): void {
@@ -320,7 +347,8 @@ export function registerLoopGoal(pi: ExtensionAPI): void {
 			loopGoalRecord = projectLoopGoal(branch);
 			run.restore(loopGoalRecord);
 			// Loops first, then the abandoned-run check: it asks whether the run's loop came back.
-			const restored = loops.restore(readLoops(loaded.stateDir));
+			pruneLoops(loaded.stateDir, cfg.loop.expiryDays * 86_400_000);
+			const restored = loops.restore(readLoops(loopsFile(loaded.stateDir, sessionId)));
 			run.reconcile();
 			if (restored.firedLate && ctx.hasUI) ctx.ui.notify(`loop-goal: ${restored.firedLate} loop(s) missed their fire time and were run once.`, "info");
 			for (const warning of loaded.warnings) if (ctx.hasUI) ctx.ui.notify(`loop-goal config: ${warning}`, "warning");
@@ -335,6 +363,7 @@ export function registerLoopGoal(pi: ExtensionAPI): void {
 			if (ctx.agent?.kind !== "main") return undefined;
 			lastActive = ctx;
 			if (event.signal.aborted) return undefined;
+			stopping = true;
 			const stopEvent = event as unknown as StopEvent;
 			// A loop-goal iteration is scored before the gate decides: a low score must not let
 			// the session finish just because the condition happens to read as satisfied.
@@ -345,6 +374,8 @@ export function registerLoopGoal(pi: ExtensionAPI): void {
 		} catch (err) {
 			pi.logger?.error?.(`loop-goal session_stop: ${(err as Error)?.message}`);
 			return undefined;
+		} finally {
+			stopping = false;
 		}
 	});
 

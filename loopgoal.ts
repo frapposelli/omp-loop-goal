@@ -13,14 +13,14 @@ import type { JudgeState, LoopGoalRecord } from "./types.ts";
 export interface LoopGoalHost {
 	sendVisible(text: string): void;
 	/**
-	 * Persist a final report. A visible message emitted from the last `session_stop` is dropped by
-	 * the host, so the report is journalled here and delivered on the next turn.
+	 * Deliver a final report, once. The host journals it and shows it now, or, when the run ends
+	 * inside `session_stop` (where a visible message is dropped), after that stop settles.
 	 */
-	persistReport(text: string): void;
+	report(text: string): void;
 	notify(text: string, level?: "info" | "warning" | "error"): void;
 	updateStatus(): void;
 	persist(record: LoopGoalRecord): void;
-	/** Schedule the next tick through the loop scheduler (dynamic wakeup). */
+	/** Arm the default next wakeup, unless the model already scheduled one this turn. */
 	scheduleTick(delaySeconds: number, reason: string, prompt: string): boolean;
 	stopLoops(reason: string): void;
 	/** Send the tick text now (first iteration), starting a turn. */
@@ -277,9 +277,9 @@ export class LoopGoalRun {
 		this.verifyStopped = !succeeded;
 	}
 
-	/** Arm the next dynamic wakeup; the model may override the delay inside the turn. */
+	/** Arm the next dynamic wakeup at the default delay; a `loop_schedule` call from the turn that just ended wins. */
 	private scheduleNext(reason: string): void {
-		const ok = this.host.scheduleTick(this.cfg.loop.defaultDelaySeconds, reason || "next iteration", "<<loop-goal>>");
+		const ok = this.host.scheduleTick(this.cfg.loop.defaultDelaySeconds, reason || "next iteration", LOOP_GOAL_SENTINEL);
 		if (!ok) {
 			// No scheduler to re-arm: fall back to an immediate next turn.
 			this.host.notify("loop-goal: the loop scheduler is unavailable; running the next iteration now.", "warning");
@@ -323,8 +323,7 @@ export class LoopGoalRun {
 		if (phase === "succeeded") this.gate.markMet(reason);
 		// A run that gave up must stop forcing work; the user can `/loop-goal resume` the gate.
 		else if ((phase === "stalled" || phase === "exhausted") && this.gate.goal?.status === "active") this.gate.pause();
-		this.host.persistReport(report);
-		this.host.sendVisible(report);
+		this.host.report(report);
 		this.host.updateStatus();
 	}
 
