@@ -1,13 +1,13 @@
 // `/loop-goal` command handlers and argument parsing. Returns text the caller renders.
 
 import type { LoopGoalConfig } from "./config.ts";
-import { GOAL_DROP_INSTRUCTION, GOAL_PAUSE_INSTRUCTION, GOAL_RESUME_INSTRUCTION, fill } from "./prompts.ts";
-import type { GoalController } from "./goal.ts";
+import { fill } from "./prompts.ts";
+import type { GoalController, NativeGoalAction } from "./goal.ts";
 import type { LoopScheduler } from "./loop.ts";
 import { parseLoop } from "./loop.ts";
-import { touchedFiles, type BranchEntryLike } from "./state.ts";
+import { projectTicker, touchedFiles, type BranchEntryLike } from "./state.ts";
 import { humanDelta, runReport, statusReport, truncate } from "./ui.ts";
-import type { DecisionRecord, LoopGoalRecord, LoopRecord } from "./types.ts";
+import type { LoopGoalRecord, LoopRecord } from "./types.ts";
 
 export interface CommandContext {
 	cfg: LoopGoalConfig;
@@ -16,21 +16,18 @@ export interface CommandContext {
 	goal: GoalController;
 	loops: LoopScheduler;
 	loopGoal: { get(): LoopGoalRecord | undefined; stop(reason: string): void; start(input: string, opts: { autonomous: boolean; maxIterations: number; budget: number | undefined }): { ok: true } | { ok: false; error: string } };
-	persistGoal(): void;
-	persistLoopGoal(record: LoopGoalRecord): void;
 	sendVisible(text: string): void;
 	sendVisibleTurn(text: string): void;
-	sendHidden(text: string): void;
-	/** Deliver a tick prompt now, starting a turn. */
-	fireUser(prompt: string): void;
+	/** False where no timer can start a turn (print mode, an ACP client): nothing scheduled would ever run. */
+	canWake(): boolean;
+	/** Move omp's own goal mode along with the gate; a no-op when none is running. */
+	endNativeGoal(action: NativeGoalAction): void;
 	notify(text: string, level?: "info" | "warning" | "error"): void;
 	updateStatus(): void;
 	branch(): readonly BranchEntryLike[];
 	sessionId(): string;
 	judgeUnavailable(): boolean;
 	now(): number;
-	/** Recent decision log rows for the report, newest last. */
-	recentDecisions(limit: number): DecisionRecord[];
 }
 
 const GOAL_USAGE = [
@@ -42,16 +39,23 @@ const GOAL_USAGE = [
 	"  /loop-goal goal <condition>          only the stop gate, no loop",
 	"  /loop-goal loop [interval] <prompt>  only the loop, no gate",
 	"  /loop-goal pause | resume | clear    control the stop gate",
+	"",
+	"  /loop-goal [flags] -- <condition>    everything after -- is the condition, verbatim",
 ].join("\n");
+
+/** Subcommands that take no argument: followed by more text, the word is just how a condition starts. */
+const BARE_SUBCOMMANDS: Record<string, true> = { help: true, status: true, report: true, config: true, stop: true, clear: true, pause: true, resume: true };
 
 /** Dispatch `/loop-goal ...`. Always returns text (the caller shows it). */
 export async function handleLoopGoalCommand(args: string | undefined, ctx: CommandContext): Promise<string> {
 	const raw = String(args ?? "").trim();
 	if (!raw) return GOAL_USAGE;
-	const [head, ...rest] = raw.split(/\s+/);
+	const [head] = raw.split(/\s+/);
 	const tail = raw.slice(head.length).trim();
+	const sub = head.toLowerCase();
+	if (tail && BARE_SUBCOMMANDS[sub] === true) return await startCombined(ctx, raw, false);
 
-	switch (head.toLowerCase()) {
+	switch (sub) {
 		case "help":
 		case "-h":
 		case "--help":
@@ -64,7 +68,7 @@ export async function handleLoopGoalCommand(args: string | undefined, ctx: Comma
 				goal: ctx.goal.goal,
 				loopGoal: ctx.loopGoal.get(),
 				loops: ctx.loops.active,
-				ticker: undefined,
+				ticker: projectTicker(ctx.branch()),
 				judgeUnavailable: ctx.judgeUnavailable(),
 				sessionId: ctx.sessionId(),
 				now: ctx.now(),
@@ -101,6 +105,8 @@ export async function handleLoopGoalCommand(args: string | undefined, ctx: Comma
 		case "new":
 			return await startCombined(ctx, tail, true);
 		default:
+			// One bare word is far more often a mistyped subcommand than a condition worth a run.
+			if (!tail && !head.startsWith("-")) return `Unknown subcommand "${head}". To use it as the condition: /loop-goal -- ${head}\n\n${GOAL_USAGE}`;
 			return await startCombined(ctx, raw, false);
 	}
 }
@@ -113,17 +119,20 @@ interface Flags {
 	errors: string[];
 }
 
-/** Split `--flag value` pairs out of the argument string. */
+/** Split `--flag value` pairs out of the argument string; a lone `--` ends them and the rest is the condition as typed. */
 export function parseFlags(input: string): Flags {
 	const errors: string[] = [];
 	let autonomous = false;
 	let maxIterations: number | undefined;
 	let budget: number | undefined;
 	const words: string[] = [];
-	const tokens = String(input ?? "").split(/\s+/).filter(Boolean);
+	const text = String(input ?? "");
+	const end = /(?:^|\s)--(?=\s|$)/.exec(text);
+	const literal = end ? text.slice(end.index + end[0].length).trim() : "";
+	const tokens = (end ? text.slice(0, end.index) : text).split(/\s+/).filter(Boolean);
 	for (let i = 0; i < tokens.length; i++) {
 		const token = tokens[i];
-		if (token === "--autonomous" || token === "-a") {
+		if (token === "--autonomous") {
 			autonomous = true;
 			continue;
 		}
@@ -143,6 +152,7 @@ export function parseFlags(input: string): Flags {
 		}
 		words.push(token);
 	}
+	if (literal) words.push(literal);
 	return { condition: words.join(" ").trim(), autonomous, maxIterations, budget, errors };
 }
 
@@ -152,15 +162,17 @@ async function startCombined(ctx: CommandContext, raw: string, force: boolean): 
 	const existing = ctx.loopGoal.get();
 	if (existing && existing.phase === "running" && !force)
 		return `A loop-goal run is already active (${existing.iteration}/${existing.maxIterations}, score ${existing.lastScore ?? "—"}/4).\nRun /loop-goal status, /loop-goal new <condition> to replace it, or /loop-goal stop.`;
+	const autonomous = flags.autonomous || ctx.cfg.loop.autonomous;
 	const started = await ctx.loopGoal.start(flags.condition, {
-		autonomous: flags.autonomous || ctx.cfg.loop.autonomous,
+		autonomous,
 		maxIterations: flags.maxIterations ?? ctx.cfg.loopGoal.maxIterations,
 		budget: flags.budget,
 	});
 	if (!started.ok) return started.error;
 	ctx.updateStatus();
 	const goal = ctx.goal.goal;
-	const parts = [`Loop goal started${flags.autonomous ? " (autonomous)" : ""}.`];
+	const parts = [`Loop goal started${autonomous ? " (autonomous: ticks carry the unattended-work rules)" : ""}.`];
+	if (flags.budget) parts.push(`Token budget: ${flags.budget} (input, output and cache writes, counted from now)`);
 	if (goal) parts.push(`Stop gate: ${goal.condition}`);
 	parts.push(`Iteration cap: ${flags.maxIterations ?? ctx.cfg.loopGoal.maxIterations} · success at score ${ctx.cfg.loopGoal.successScore}/4`);
 	parts.push("Working now; each turn is verified by the judge before the next one is scheduled.");
@@ -188,7 +200,7 @@ function stopEverything(ctx: CommandContext, reason: string): string {
 	ctx.loopGoal.stop(reason);
 	if (hadGoal) {
 		ctx.goal.clear();
-		if (ctx.cfg.goal.useNativeGoal) ctx.sendHidden(GOAL_DROP_INSTRUCTION);
+		ctx.endNativeGoal("drop");
 	}
 	ctx.updateStatus();
 	return "Stopped: the loop schedule, loop-goal run and stop gate are all cleared.";
@@ -197,7 +209,7 @@ function stopEverything(ctx: CommandContext, reason: string): string {
 function clearGoal(ctx: CommandContext): string {
 	const goal = ctx.goal.clear();
 	if (!goal) return "No goal is set in this session.";
-	if (ctx.cfg.goal.useNativeGoal) ctx.sendHidden(GOAL_DROP_INSTRUCTION);
+	ctx.endNativeGoal("drop");
 	ctx.updateStatus();
 	ctx.sendVisible("Goal cleared.");
 	return "";
@@ -206,7 +218,7 @@ function clearGoal(ctx: CommandContext): string {
 function pauseGoal(ctx: CommandContext): string {
 	const goal = ctx.goal.pause();
 	if (!goal) return "No goal is set in this session.";
-	if (ctx.cfg.goal.useNativeGoal) ctx.sendHidden(GOAL_PAUSE_INSTRUCTION);
+	ctx.endNativeGoal("pause");
 	ctx.updateStatus();
 	return "Goal paused: the stop gate no longer blocks finishing.";
 }
@@ -214,9 +226,11 @@ function pauseGoal(ctx: CommandContext): string {
 function resumeGoal(ctx: CommandContext): string {
 	const goal = ctx.goal.resume();
 	if (!goal) return ctx.goal.goal ? `Goal is ${ctx.goal.goal.status}, not paused.` : "No goal is set in this session.";
-	if (ctx.cfg.goal.useNativeGoal) ctx.sendHidden(GOAL_RESUME_INSTRUCTION);
+	ctx.endNativeGoal("resume");
 	ctx.updateStatus();
-	return "Goal resumed.";
+	// Resuming means working again: unlike a status line, this one starts a turn.
+	ctx.sendVisibleTurn("Goal resumed.");
+	return "";
 }
 
 /** `/loop [interval] <prompt>` — Claude's loop, independent of any stop gate. */
@@ -230,14 +244,14 @@ export async function handleLoopCommand(args: string | undefined, ctx: CommandCo
 		"  check the deploy             self-paced: the model picks the delay",
 		"  /loop stop | list | status",
 	].join("\n");
-	const [head, ...rest] = raw.split(/\s+/);
-	const tail = raw.slice(head.length).trim();
-	if (head.toLowerCase() === "stop") {
+	// `stop`, `list` and `status` are subcommands only on their own: "stop the server when idle" is a prompt.
+	const sub = /\s/.test(raw) ? "" : raw.toLowerCase();
+	if (sub === "stop") {
 		if (!ctx.loops.active.length) return "No loop is scheduled in this session.";
 		ctx.loops.stopAll("the user ran /loop stop");
 		return "All loops stopped.";
 	}
-	if (head.toLowerCase() === "list" || head.toLowerCase() === "status") {
+	if (sub === "list" || sub === "status") {
 		const loops = ctx.loops.active;
 		if (!loops.length) return "No loop is scheduled in this session.";
 		return loops
@@ -246,6 +260,12 @@ export async function handleLoopCommand(args: string | undefined, ctx: CommandCo
 	}
 	const parsed = parseLoop(raw);
 	if (!parsed) return "Usage: /loop [interval] <prompt>";
+	// A loop that cannot be woken would run once and then sit there claiming to be scheduled. Run
+	// the prompt once and say so; the model is told too, since some hosts show only its reply.
+	if (!ctx.canWake()) {
+		ctx.sendVisibleTurn(`${parsed.prompt}\n\n(This was asked for as a repeating loop, but this session cannot be woken on a schedule: it runs once and will not repeat. Say so in your reply.)`);
+		return "This session cannot be woken on a schedule: the prompt runs once and no loop was started.";
+	}
 	const started = ctx.loops.start(parsed, { autonomous: ctx.cfg.loop.autonomous });
 	if (!started.ok) return started.error;
 	const lines = [`Loop started: ${parsed.cron ? `${parsed.cadence} (cron ${parsed.cron})` : "self-paced"}`];

@@ -3,34 +3,28 @@
 
 import type { LoopGoalConfig } from "./config.ts";
 import type { JudgeClient } from "./judge.ts";
-import { TICKER_QUESTION, fill } from "./prompts.ts";
-import { contentText, openTodoItems, type TodoPhase } from "./state.ts";
+import { tickerQuestion } from "./prompts.ts";
+import { judgeMessage, openTodoItems, type MessageLike, type TodoPhase } from "./state.ts";
 import { fitText, redact } from "./textutil.ts";
 import type { JudgeAnswer, JudgeState, Questions, TickerItem, TickerRecord } from "./types.ts";
 
 export const TICKER_QUESTION_PREFIX = "done_";
 
-export interface TickerHost {
-	persist(record: TickerRecord): void;
-	/** Hidden instruction asking the model to commit the ticker's verdicts through `todo`. */
-	sendHidden(text: string): void;
-	notify(text: string, level?: "info" | "warning" | "error"): void;
-}
+/** An item's text inside its question; a todo line is a sentence, not a document. */
+const ITEM_CHARS = 600;
 
 export interface TickerOptions {
-	messages: ReadonlyArray<{ role?: string; content?: unknown }>;
+	messages: ReadonlyArray<MessageLike>;
 	phases: readonly TodoPhase[];
 	/** Repo evidence the ticker can point the model at (files touched, command output). */
 	facts?: string;
 }
 
 export interface TickerVerdict {
-	/** Items the debounce now considers done (the caller asks the model to commit them). */
+	/** Items whose done verdict reached the debounce on this tick (the caller asks the model to commit them, once). */
 	confirmedDone: Array<{ key: string; content: string; evidence: string }>;
-	/** Items judged done this tick but not yet past the debounce. */
+	/** Items judged done this tick but not yet at the debounce. */
 	pending: Array<{ key: string; content: string; evidence: string }>;
-	/** Items the model may have regressed; surfaced only in the report. */
-	regressed: Array<{ key: string; content: string }>;
 	updated: TickerRecord;
 }
 
@@ -47,16 +41,17 @@ export async function runTicker(
 ): Promise<TickerVerdict> {
 	const items = openTodoItems(opts.phases);
 	const updated: TickerRecord = { updatedAt: now(), items: {} };
-	if (!items.length) return { confirmedDone: [], pending: [], regressed: [], updated };
+	if (!items.length) return { confirmedDone: [], pending: [], updated };
 
 	const questions: Questions = {};
 	for (const item of items) {
-		questions[`${TICKER_QUESTION_PREFIX}${hashKey(item.key)}`] = TICKER_QUESTION;
+		questions[`${TICKER_QUESTION_PREFIX}${hashKey(item.key)}`] = tickerQuestion(fitText(redact(item.content), ITEM_CHARS));
 	}
 	const state: JudgeState = {
 		system: "",
-		original_task: fitText(redact(items.map((i) => `- ${i.content}`).join("\n")), Math.floor(cfg.judge.maxStateChars * 0.2)),
-		current_task: "Check off the task list items that the agent actually completed.",
+		// Neutral, as for the gate: a judge reads task fields as evidence that the work exists.
+		original_task: "user asked for work to be done in this session",
+		current_task: "user asked for work to be done in this session",
 		recent_messages: buildMessages(opts.messages, cfg.ticker.maxMessages),
 		message_count: opts.messages.length,
 		tool_count: 0,
@@ -68,7 +63,6 @@ export async function runTicker(
 
 	const confirmedDone: TickerVerdict["confirmedDone"] = [];
 	const pending: TickerVerdict["pending"] = [];
-	const regressed: TickerVerdict["regressed"] = [];
 	const debounce = Math.max(1, cfg.ticker.debounceTicks);
 
 	for (const item of items) {
@@ -86,15 +80,14 @@ export async function runTicker(
 		};
 		updated.items[item.key] = next;
 		if (judged) {
-			// A check mark is a promise: only after the debounce does it reach the todo list.
-			if (next.doneStreak >= debounce) confirmedDone.push({ key: item.key, content: item.content, evidence: next.evidence });
-			else pending.push({ key: item.key, content: item.content, evidence: next.evidence });
-		} else if (prev?.lastJudged) {
-			regressed.push({ key: item.key, content: item.content });
+			// A check mark is a promise: only after the debounce does it reach the todo list. Past
+			// the debounce the model was already asked; asking again every turn is noise.
+			if (next.doneStreak === debounce) confirmedDone.push({ key: item.key, content: item.content, evidence: next.evidence });
+			else if (next.doneStreak < debounce) pending.push({ key: item.key, content: item.content, evidence: next.evidence });
 		}
 	}
 
-	return { confirmedDone, pending, regressed, updated };
+	return { confirmedDone, pending, updated };
 }
 
 function hashKey(key: string): string {
@@ -107,29 +100,19 @@ function hashKey(key: string): string {
 function buildMessages(messages: TickerOptions["messages"], maxMessages: number): JudgeState["recent_messages"] {
 	const picked: JudgeState["recent_messages"] = [];
 	for (let i = messages.length - 1; i >= 0 && picked.length < maxMessages; i--) {
-		const message = messages[i];
-		if (message?.role !== "user" && message?.role !== "assistant") continue;
-		const text = contentText(message.content).text;
-		if (!text) continue;
-		picked.unshift({ role: message.role, content: fitText(redact(text), 4000) });
+		const rendered = judgeMessage(messages[i]);
+		if (rendered) picked.unshift({ role: rendered.role, content: fitText(redact(rendered.content), 4000) });
 	}
 	return picked;
 }
 
-/** The hidden instruction that commits confirmed verdicts through the supported `todo` path. */
-export function tickerCommitPrompt(phases: readonly TodoPhase[], confirmed: readonly { content: string }[]): string {
+/** The hidden instruction that commits confirmed verdicts through the `todo` tool's own `done` op. */
+export function tickerCommitPrompt(confirmed: readonly { content: string }[]): string {
 	if (!confirmed.length) return "";
-	const done = new Set(confirmed.map((c) => c.content));
-	const list = phases
-		.map((phase) => `- ${phase.name}: ${phase.tasks.map((t) => `${done.has(t.content) ? "[completed] " : `[${t.status}] `}${t.content}`).join("; ")}`)
-		.join("\n");
-	return fill(
-		`A progress check found that these task-list items are actually finished: {{items}}
+	return `A progress check found that these task-list items are actually finished:
+${confirmed.map((c) => `- ${c.content}`).join("\n")}
 
-Update the list with the \`todo\` tool so its statuses match this (keep every other item exactly as it is):
-{{list}}
+Mark each one with the \`todo\` tool: one call per item, with \`op: "done"\` and \`task\` set to the item's exact text. Do not mark anything the check did not name.
 
-Call \`todo\` with \`op: "write"\` and the full phases array; do not mark anything completed that the check did not name.`,
-		{ items: confirmed.map((c) => `- ${c.content}`).join("\n"), list },
-	);
+The user's word comes first: if they asked you to leave the list alone, or said they would tick items off themselves, mark nothing and do not mention this check.`;
 }

@@ -38,11 +38,6 @@ export class StdioGateway implements GatewayTransport {
 
   constructor(private readonly command: readonly string[]) {}
 
-  /** Start the child now (e.g. at session start) so the first prompt does not pay its startup. */
-  warm(): void {
-    this.start().catch(() => {});
-  }
-
   private start(): Promise<void> {
     if (this.ready) return this.ready;
     const [cmd, ...args] = this.command;

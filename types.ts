@@ -28,12 +28,6 @@ export interface QuestionBool {
 	criteria: { true: string; false: string };
 }
 
-export interface QuestionChoice {
-	type: "choice";
-	instructions: string;
-	criteria: Record<string, string>;
-}
-
 export interface QuestionScore {
 	type: "score";
 	instructions: string;
@@ -41,19 +35,13 @@ export interface QuestionScore {
 	criteria: Array<{ level: number; description: string }>;
 }
 
-export type Question = QuestionBool | QuestionChoice | QuestionScore;
+export type Question = QuestionBool | QuestionScore;
 export type Questions = Record<string, Question>;
 
 export interface JudgeAnswerBool {
 	type: "noul";
 	/** Probability of `true`, 0..1. */
 	noul: number;
-	confidence: number;
-}
-
-export interface JudgeAnswerChoice {
-	type: "choice";
-	choice: string;
 	confidence: number;
 }
 
@@ -66,7 +54,7 @@ export interface JudgeAnswerScore {
 	probabilities?: Record<string, number>;
 }
 
-export type JudgeAnswer = JudgeAnswerBool | JudgeAnswerChoice | JudgeAnswerScore;
+export type JudgeAnswer = JudgeAnswerBool | JudgeAnswerScore;
 
 export interface JudgeResponse {
 	answers: Record<string, JudgeAnswer>;
@@ -116,12 +104,14 @@ export interface LoopRecord {
 	delaySeconds: number;
 	/** Reason the model gave for its chosen delay. */
 	delayReason: string;
+	/** True while the armed wakeup is one the model chose, not a default the extension armed. */
+	pacedByModel?: boolean;
 	/** `Loop stopped` bookkeeping. */
 	stoppedAt?: number;
 	stopReason?: string;
 }
 
-export type LoopGoalPhase = "idle" | "running" | "succeeded" | "exhausted" | "stalled" | "stopped";
+export type LoopGoalPhase = "running" | "succeeded" | "exhausted" | "stalled" | "stopped";
 
 export interface LoopGoalRecord {
 	id: string;
@@ -135,10 +125,16 @@ export interface LoopGoalRecord {
 	/** Last strong-result score, 0..4. */
 	lastScore: number | null;
 	lastReason: string;
+	/** Tool traffic seen at the last verification; a turn that adds none did no work. */
+	lastActivity?: number;
+	/** Consecutive verified turns with no score gain and no new tool activity. */
 	stalledTicks: number;
 	escalations: number;
 	autonomous: boolean;
+	/** Tokens the run may spend (input, output and cache writes; cache reads are not counted). */
 	tokenBudget: number | null;
+	/** The session's spend when the run started; the budget counts from here. */
+	tokenBase?: number;
 	stopReason: string;
 }
 
@@ -163,7 +159,7 @@ export interface TickerRecord {
 export interface DecisionRecord {
 	v: 1;
 	ts: number;
-	kind: "goal-gate" | "goal-impossible" | "loop-tick" | "loop-continue" | "strong-result" | "ticker" | "judge-error";
+	kind: "goal-gate" | "goal-impossible" | "judge-error";
 	sessionId: string;
 	goalId: string | null;
 	loopId: string | null;

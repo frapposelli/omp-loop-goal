@@ -4,21 +4,25 @@
 import type { LoopGoalConfig } from "./config.ts";
 import type { JudgeClient } from "./judge.ts";
 import { JudgeError } from "./judge.ts";
-import { GOAL_ARM_INSTRUCTION, GOAL_COMPLETE_INSTRUCTION, Q, buildObjective, fill, goalGateQuestion, goalImpossibleQuestion } from "./prompts.ts";
-import { contentText, readTranscript, type BranchEntryLike } from "./state.ts";
+import { Q, buildObjective, goalGateQuestion, goalImpossibleQuestion } from "./prompts.ts";
+import { TOOL_ROLE, contentText, judgeMessage, type MessageLike } from "./state.ts";
 import { fitText, newId, normalizeForHash, redact } from "./textutil.ts";
 import type { GoalRecord, JudgeState, RecentMessage } from "./types.ts";
 
+/** A transition the extension asks of omp's own goal mode. `complete` ends it because the judge verified the condition. */
+export type NativeGoalAction = "complete" | "drop" | "pause" | "resume";
+
 /** The host surface the controller needs; `registerLoopGoal` supplies the real one. */
 export interface GoalHost {
-	sendHidden(text: string): void;
 	sendVisible(text: string): void;
 	/** Visible message that also starts a turn: arming a gate must get work moving. */
 	sendVisibleTurn(text: string): void;
-	/** The session branch, for the post-score gate re-check. */
-	branch(): readonly BranchEntryLike[] | undefined;
-	/** Make the built-in `goal` tool active so the model can arm goal mode. */
-	armNativeGoalTool(): Promise<boolean>;
+	/** Put omp's own goal mode on this objective; false when it could not be armed or requested. */
+	armNativeGoal(objective: string, tokenBudget?: number): Promise<boolean>;
+	/** Move omp's goal mode along with the gate. A no-op when no native goal is running. */
+	endNativeGoal(action: NativeGoalAction): void;
+	/** True while omp's goal mode is running: it starts a new turn every time one ends. */
+	nativeGoalActive(): boolean;
 	persist(record: GoalRecord): void;
 	log(record: {
 		kind: "goal-gate" | "goal-impossible" | "judge-error";
@@ -65,7 +69,7 @@ export function checkCondition(raw: string, cap: number): ConditionCheck {
 /** Compact, bounded judge state from the live transcript. */
 export function buildGoalState(opts: {
 	condition: string;
-	messages: ReadonlyArray<{ role?: string; content?: unknown }>;
+	messages: ReadonlyArray<MessageLike>;
 	lastAssistant?: string;
 	maxChars: number;
 	maxMessages: number;
@@ -73,11 +77,10 @@ export function buildGoalState(opts: {
 }): JudgeState {
 	const texts: RecentMessage[] = [];
 	for (const message of opts.messages) {
-		const role = message?.role;
-		if (role !== "user" && role !== "assistant") continue;
-		const text = contentText(message.content).text;
-		if (text) texts.push({ role, content: redact(text) });
+		const rendered = judgeMessage(message);
+		if (rendered) texts.push({ role: rendered.role, content: redact(rendered.content) });
 	}
+	const tools = texts.reduce((n, m) => (m.role === TOOL_ROLE ? n + 1 : n), 0);
 	const last = opts.lastAssistant?.trim();
 	if (last && texts[texts.length - 1]?.content !== last) texts.push({ role: "assistant", content: redact(last) });
 
@@ -98,8 +101,8 @@ export function buildGoalState(opts: {
 		original_task: "user asked for work to be done in this session",
 		current_task: "user asked for work to be done in this session",
 		recent_messages: picked,
-		message_count: texts.length,
-		tool_count: 0,
+		message_count: texts.length - tools,
+		tool_count: tools,
 		context_is_excerpt: true,
 		facts: [
 			opts.facts,
@@ -111,13 +114,28 @@ export function buildGoalState(opts: {
 }
 
 export interface StopEvent {
-	messages?: ReadonlyArray<{ role?: string; content?: unknown }>;
+	messages?: ReadonlyArray<MessageLike>;
 	last_assistant_message?: { content?: unknown; stopReason?: string };
-	stop_hook_active?: boolean;
 	signal?: AbortSignal;
 }
 
 export type StopDecision = { decision: "block"; reason: string } | undefined;
+
+/** One answer to "may this session stop?". */
+export interface GateVerdict {
+	value: boolean;
+	/** The judge's probability that the condition holds. */
+	probability: number;
+	model?: string;
+	latencyMs: number;
+	/** Why a negative verdict is negative, when more than the gate question decided it. */
+	detail?: string;
+	/**
+	 * Set on a negative verdict when the run's loop has a wakeup the model scheduled itself: the
+	 * work is waiting on something, and will be checked again when it wakes.
+	 */
+	wait?: { until: number; reason: string };
+}
 
 /** The gate: evaluated on every main-session stop while a goal is active. */
 export class GoalController {
@@ -132,23 +150,23 @@ export class GoalController {
 		private readonly now: () => number = Date.now,
 	) {}
 
-	configure(cfg: LoopGoalConfig): void {
-		this.cfg = cfg;
-	}
-
-
 	get goal(): GoalRecord | undefined {
 		return this.record;
 	}
 
 	/** Rehydrate from persisted session state (a resumed session keeps its gate). */
 	restore(record: GoalRecord | undefined): void {
-		this.record = record && record.status !== "cleared" ? record : record;
+		this.record = record;
 		this.gateDisabled = record?.status === "capped";
 	}
 
-	/** Arm (or re-arm) the gate. Returns the record, or an error string the command shows. */
-	async activate(raw: string, opts: { maxIterations?: number; budget?: number } = {}): Promise<{ ok: true; goal: GoalRecord; replaced: boolean; nativeGoal: boolean } | { ok: false; error: string }> {
+	/**
+	 * Arm (or re-arm) the gate. Returns the record, or an error string the command shows.
+	 * `native: false` keeps omp's own goal mode out of it (and ends one that is running). A
+	 * loop-goal run needs that: goal mode continues the moment a turn ends and cannot be paused
+	 * from inside one, so with it armed a run could never wait for its wakeup.
+	 */
+	async activate(raw: string, opts: { maxIterations?: number; budget?: number; native?: boolean } = {}): Promise<{ ok: true; goal: GoalRecord; replaced: boolean; nativeGoal: boolean } | { ok: false; error: string }> {
 		const check = checkCondition(raw, this.cfg.goal.conditionCharCap);
 		if (!check.ok || !check.condition) return { ok: false, error: check.error ?? "invalid condition" };
 		const previous = this.record;
@@ -169,16 +187,10 @@ export class GoalController {
 		this.gateDisabled = false;
 		this.host.persist(goal);
 		this.host.updateStatus();
-		// omp's goal tool ships inactive; without activating it, the hidden instruction below is
-		// noise the model cannot act on (it reports "there is no goal tool").
 		let nativeGoal = false;
-		if (this.cfg.goal.useNativeGoal && !(previous && previous.status === "active" && !replaced)) {
-			nativeGoal = await this.host.armNativeGoalTool();
-			if (nativeGoal) {
-				const objective = buildObjective(goal.condition);
-				const budgetClause = opts.budget ? ` and \`token_budget: ${Math.round(opts.budget)}\`` : "";
-				this.host.sendHidden(fill(GOAL_ARM_INSTRUCTION, { budgetClause, objective }));
-			}
+		if (opts.native === false) this.host.endNativeGoal("drop");
+		else if (this.cfg.goal.useNativeGoal && !(previous && previous.status === "active" && !replaced)) {
+			nativeGoal = await this.host.armNativeGoal(buildObjective(goal.condition), opts.budget ? Math.round(opts.budget) : undefined);
 		}
 		return { ok: true, goal, replaced, nativeGoal };
 	}
@@ -208,67 +220,28 @@ export class GoalController {
 		return this.record;
 	}
 
-	/** Re-judge the condition over the latest transcript (used by the strong-result verifier). */
-	async recheck(): Promise<boolean | undefined> {
-		const goal = this.record;
-		if (!goal || goal.status !== "active") return goal?.status === "met" ? true : undefined;
-		const branch = this.host.branch();
-		if (!branch) return undefined;
-		const transcript = readTranscript(branch);
-		const state = buildGoalState({
-			condition: goal.condition,
-			messages: transcript.messages,
-			maxChars: this.cfg.judge.maxStateChars,
-			maxMessages: 24,
-			facts: "Re-check after the iteration's turn ended.",
-		});
-		let verdict: { value: boolean; probability: number; model?: string; latencyMs: number };
-		try {
-			verdict = await this.client.judgeBool(state, Q.gate, goalGateQuestion(goal.condition), {
-				model: this.cfg.judge.model,
-				timeoutMs: this.cfg.judge.timeoutMs,
-				threshold: this.cfg.judge.boolThreshold,
-			});
-		} catch (err) {
-			this.host.log({ kind: "judge-error", goalId: goal.id, judgeModel: this.cfg.judge.model.join(","), verdict: "error", reason: String((err as Error)?.message ?? err), latencyMs: 0, iteration: goal.iterations });
-			return undefined;
-		}
-		const reason = verdict.value ? `satisfied (p=${verdict.probability.toFixed(2)})` : `not satisfied (p=${verdict.probability.toFixed(2)})`;
-		this.host.log({
-			kind: "goal-gate",
-			goalId: goal.id,
-			judgeModel: verdict.model ?? null,
-			verdict: verdict.value ? "met" : "not-met",
-			reason,
-			latencyMs: verdict.latencyMs,
-			iteration: goal.iterations,
-		});
-		if (verdict.value) {
-			this.record = { ...goal, status: "met", lastReason: reason, updatedAt: this.now() };
-			this.host.persist(this.record);
-			this.host.updateStatus();
-			return true;
-		}
-		this.record = { ...goal, lastReason: reason, updatedAt: this.now() };
-		this.host.persist(this.record);
-		return false;
-	}
-
-	/** Internal transition used by the strong-result verifier. */
+	/** A loop-goal run verified its result: the gate opens with it, and native goal mode is told. */
 	markMet(reason: string): void {
 		if (!this.record) return;
+		const wasMet = this.record.status === "met";
 		// Keep the judge's own evidence when the gate already recorded it; a verifier summary must
 		// not overwrite why the gate actually opened.
-		const lastReason = this.record.status === "met" && this.record.lastReason ? this.record.lastReason : reason;
+		const lastReason = wasMet && this.record.lastReason ? this.record.lastReason : reason;
 		this.record = { ...this.record, status: "met", lastReason, updatedAt: this.now() };
 		this.host.persist(this.record);
 		this.host.updateStatus();
+		if (!wasMet) this.host.endNativeGoal("complete");
 	}
 
-	/** Stop-gate evaluation. `undefined` allows the stop; a block starts another turn. */
-	async onStop(event: StopEvent): Promise<StopDecision> {
-		const goal = this.record;
-		if (!goal || goal.status !== "active") return undefined;
+	/**
+	 * Stop-gate evaluation. `undefined` allows the stop; a block starts another turn.
+	 * A loop-goal run that just verified this turn passes its `verdict`: the run and the gate then
+	 * act on one answer instead of asking the judge twice and possibly hearing two.
+	 */
+	async onStop(event: StopEvent, verdict?: GateVerdict): Promise<StopDecision> {
+		const armed = this.record;
+		if (!armed || armed.status !== "active") return undefined;
+		let goal = armed;
 		if (event.signal?.aborted) return undefined;
 		const last = event.last_assistant_message;
 		if (last?.stopReason === "error" || last?.stopReason === "aborted") return undefined;
@@ -279,9 +252,13 @@ export class GoalController {
 			this.host.persist(this.record);
 			this.host.updateStatus();
 			this.host.notify(`loop-goal: attempt cap reached (${goal.iterations}/${goal.maxIterations}); the stop gate is now open.`, "warning");
+			// The gate gave up; omp's goal mode must not go on starting turns for it.
+			this.host.endNativeGoal("pause");
 			return undefined;
 		}
-		if (this.gateDisabled) return undefined;
+		// A verdict in hand means a judge answered, whatever the gate's own calls did before.
+		if (verdict) this.gateDisabled = false;
+		else if (this.gateDisabled) return undefined;
 
 		const state = buildGoalState({
 			condition: goal.condition,
@@ -293,12 +270,17 @@ export class GoalController {
 		});
 		const opts = { model: this.cfg.judge.model, timeoutMs: this.cfg.judge.timeoutMs, threshold: this.cfg.judge.boolThreshold };
 
-		let verdict: { value: boolean; probability: number; model?: string; latencyMs: number };
-		try {
-			verdict = await this.client.judgeBool(state, Q.gate, goalGateQuestion(goal.condition), opts, event.signal);
-		} catch (err) {
-			return this.onJudgeError(goal, err);
+		if (!verdict) {
+			try {
+				verdict = await this.client.judgeBool(state, Q.gate, goalGateQuestion(goal.condition), opts, event.signal);
+			} catch (err) {
+				// The user interrupting the stop is not the judge failing.
+				if (event.signal?.aborted) return undefined;
+				return this.onJudgeError(goal, err);
+			}
 		}
+		// The judge answered: earlier failures were not consecutive.
+		goal = { ...goal, judgeErrors: 0 };
 
 		if (verdict.value) {
 			this.record = { ...goal, status: "met", lastReason: `satisfied (p=${verdict.probability.toFixed(2)})`, updatedAt: this.now() };
@@ -314,12 +296,28 @@ export class GoalController {
 				iteration: goal.iterations,
 			});
 			this.host.sendVisible(`Goal met: ${goal.condition}`);
-			if (this.cfg.goal.useNativeGoal) this.host.sendHidden(GOAL_COMPLETE_INSTRUCTION);
+			this.host.endNativeGoal("complete");
+			return undefined;
+		}
+
+		// Not satisfied, but the model scheduled its own wakeup: it is waiting, not quitting. Blocking
+		// would only make it burn turns until then, so the stop goes through. Nothing is conceded:
+		// the gate stays armed, this costs none of its attempts, and the wakeup is judged in turn.
+		// With omp's goal mode running there is no wait to have: it would start the next turn at
+		// once, and each of those would be let through here, a judge call apiece.
+		if (verdict.wait && !this.host.nativeGoalActive()) {
+			const until = new Date(verdict.wait.until).toISOString().slice(11, 16);
+			const reason = `waiting until ${until}Z (${verdict.wait.reason}); ${verdict.detail ?? `not satisfied (p=${verdict.probability.toFixed(2)})`}`;
+			this.record = { ...goal, lastReason: reason, updatedAt: this.now() };
+			this.host.persist(this.record);
+			this.host.updateStatus();
+			this.host.log({ kind: "goal-gate", goalId: goal.id, judgeModel: verdict.model ?? null, verdict: "waiting", reason, latencyMs: verdict.latencyMs, iteration: goal.iterations });
+			this.host.notify(`loop-goal: not verified yet; the stop is allowed because the model scheduled a wakeup at ${until}Z (${verdict.wait.reason}).`, "info");
 			return undefined;
 		}
 
 		// Not satisfied. Only consider "impossible" once real work has been attempted.
-		let reason = `The condition is not satisfied yet (p=${verdict.probability.toFixed(2)}). Keep working toward it with direct evidence: ${goal.condition}`;
+		const reason = `${verdict.detail ?? `The condition is not satisfied yet (p=${verdict.probability.toFixed(2)})`}. Keep working toward it with direct evidence: ${goal.condition}`;
 		if (goal.iterations >= 2) {
 			try {
 				const impossible = await this.client.judgeBool(state, Q.impossible, goalImpossibleQuestion(goal.condition), opts, event.signal);
@@ -337,6 +335,7 @@ export class GoalController {
 						iteration: goal.iterations,
 					});
 					this.host.sendVisible(`Goal couldn't be achieved: ${goal.condition} — the judge reported it unachievable in this session.`);
+					this.host.endNativeGoal("drop");
 					return undefined;
 				}
 			} catch {
@@ -360,30 +359,43 @@ export class GoalController {
 	}
 
 	/**
-	 * A judge that cannot answer must not trap the user: fail open, count the failure, and
-	 * disable the gate for the rest of the session after the configured number of errors.
+	 * A loop-goal run could not get this turn's verdict. That is the gate's judge failing too: it is
+	 * accounted for here rather than by asking again, since a gate answering alone could call the
+	 * goal met while the run it belongs to stays unverified.
+	 */
+	onVerifierError(err: unknown): StopDecision {
+		const goal = this.record;
+		if (!goal || goal.status !== "active") return undefined;
+		return this.onJudgeError(goal, err);
+	}
+
+	/**
+	 * A judge that cannot answer must not trap the user: fail open, say so, count the failure, and
+	 * disable the gate for the rest of the session after the configured number of consecutive
+	 * errors. Only a misconfigured judge (no credential, no such model) disables it at once: a
+	 * gateway that died or timed out may answer the next stop.
 	 */
 	private onJudgeError(goal: GoalRecord, err: unknown): StopDecision {
 		const message = err instanceof JudgeError ? `${err.code}: ${err.message}` : String((err as Error)?.message ?? err);
-		const errors = goal.judgeErrors + 1;
-		const permanent = err instanceof JudgeError && (err.code === "unavailable" || err.code === "config");
-		const disable = permanent || errors >= this.cfg.goal.disableAfterJudgeErrors;
-		this.record = {
-			...goal,
-			judgeErrors: errors,
-			lastReason: `judge error: ${message}`,
-			...(disable ? { status: "active" as const } : {}),
-			updatedAt: this.now(),
-		};
+		// A call skipped inside the client's backoff window is the outage already counted.
+		const skipped = err instanceof JudgeError && err.retryAt !== undefined;
+		const errors = skipped ? goal.judgeErrors : goal.judgeErrors + 1;
+		const disable = (err instanceof JudgeError && err.code === "config") || errors >= this.cfg.goal.disableAfterJudgeErrors;
+		this.record = { ...goal, judgeErrors: errors, lastReason: `judge error: ${message}`, updatedAt: this.now() };
 		this.host.persist(this.record);
 		this.host.updateStatus();
 		this.host.log({ kind: "judge-error", goalId: goal.id, judgeModel: this.cfg.judge.model.join(","), verdict: "error", reason: message, latencyMs: 0, iteration: goal.iterations });
 		if (disable) {
 			this.gateDisabled = true;
-			this.host.notify(`loop-goal: the judge is unavailable (${message}). The stop gate is disabled for this session; set judge.model in ~/.config/omp-loop-goal/config.json.`, "warning");
+			this.host.updateStatus();
+			this.host.notify(`loop-goal: the judge is unavailable (${message}). The stop gate is disabled for this session; check the judge settings (/loop-goal config) and arm the goal again.`, "warning");
+			return undefined;
 		}
-		if (this.cfg.goal.failOpenOnJudgeError) return undefined;
-		if (disable) return undefined;
+		if (this.cfg.goal.failOpenOnJudgeError) {
+			// The session is about to go idle with the goal still armed: never let that pass unseen.
+			this.host.notify(`loop-goal: the judge could not answer (${message}). This stop was allowed without a verdict; the goal stays active and is judged at the next stop.`, "warning");
+			return undefined;
+		}
 		return { decision: "block", reason: `The stop gate could not be evaluated (${message}). Verify the condition directly: ${goal.condition}` };
 	}
 

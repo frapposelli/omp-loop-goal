@@ -3,16 +3,17 @@
 
 import type { LoopGoalConfig } from "./config.ts";
 import {
-	AUTONOMOUS_LOOP_DYNAMIC_SENTINEL,
-	AUTONOMOUS_LOOP_SENTINEL,
+	AUTONOMOUS_GOAL_REMINDER,
 	AUTONOMOUS_PREAMBLE,
+	AUTONOMOUS_SELF_PACED_CLOSING,
+	FIXED_CLOSING,
+	SELF_PACED_CLOSING,
 	AUTONOMOUS_TICK,
 	AUTONOMOUS_TICK_REMINDER,
 	LOOP_CONTINUATION,
 	LOOP_GOAL_SENTINEL,
 	LOOP_GOAL_TICK,
 	LOOP_GOAL_TICK_REMINDER,
-	LOOP_TICK,
 	LOOP_TICK_REMINDER,
 	fill,
 	isSentinel,
@@ -248,12 +249,21 @@ export interface LoopHost {
 	clearTimer(handle: unknown): void;
 	sessionId(): string;
 	cwd(): string;
+	/** False while a turn is running. */
+	isIdle(): boolean;
 }
+
+/** The longest delay a timer can hold: a 32-bit millisecond count. A longer one fires immediately. */
+export const MAX_TIMER_MS = 2 ** 31 - 1;
+
+/** How long a wakeup that falls due while a turn is running waits before trying again. */
+export const BUSY_RETRY_MS = 15_000;
+
+/** Reminders one tick may cost the model before the scheduler arms the next wakeup itself. */
+export const KEEPALIVE_MAX_BLOCKS = 3;
 
 export interface StartOptions {
 	autonomous?: boolean;
-	/** Skip the immediate first run (used by `/loop-goal`, which ticks through its own path). */
-	deferFirst?: boolean;
 }
 
 export class LoopScheduler {
@@ -263,6 +273,10 @@ export class LoopScheduler {
 	private readonly pending = new Set<string>();
 	/** Loops the model explicitly stopped this turn (never blocked afterwards). */
 	private readonly stoppedByModel = new Set<string>();
+	/** Keepalive blocks spent on each loop's current tick. */
+	private readonly nudges = new Map<string, number>();
+	/** Text of the next `/loop-goal` tick, owned by the run; `undefined` when no run is active. */
+	private loopGoalTick: (() => string | undefined) | undefined;
 
 	constructor(
 		private readonly host: LoopHost,
@@ -270,8 +284,12 @@ export class LoopScheduler {
 		private readonly now: () => number = Date.now,
 	) {}
 
-	configure(cfg: LoopGoalConfig): void {
-		this.cfg = cfg;
+	/**
+	 * The combined run supplies every `<<loop-goal>>` tick: only it knows the condition, the
+	 * iteration and the last score, and each tick it hands out counts as one iteration.
+	 */
+	onLoopGoalTick(provider: () => string | undefined): void {
+		this.loopGoalTick = provider;
 	}
 
 	get active(): LoopRecord[] {
@@ -287,6 +305,13 @@ export class LoopScheduler {
 		return [...this.loops.values()].find((l) => l.kind === "dynamic");
 	}
 
+	/** The wakeup the model scheduled for the self-paced loop, while it is still ahead: a deliberate wait. */
+	modelWakeup(): { at: number; reason: string } | undefined {
+		const record = this.dynamicLoop();
+		if (!record?.pacedByModel || record.nextFireAt <= this.now()) return undefined;
+		return { at: record.nextFireAt, reason: record.delayReason };
+	}
+
 	private arm(record: LoopRecord): void {
 		const existing = this.timers.get(record.id);
 		if (existing !== undefined) {
@@ -295,10 +320,13 @@ export class LoopScheduler {
 		}
 		if (record.nextFireAt <= 0) return;
 		const delay = Math.max(0, record.nextFireAt - this.now());
+		// A fire time further out than one timer can hold is reached in hops.
+		const wait = Math.min(delay, MAX_TIMER_MS);
 		const handle = this.host.setTimer(() => {
 			this.timers.delete(record.id);
-			this.tick(record.id);
-		}, delay);
+			if (wait < delay) this.arm(record);
+			else this.tick(record.id);
+		}, wait);
 		this.timers.set(record.id, handle);
 	}
 
@@ -315,7 +343,7 @@ export class LoopScheduler {
 			kind,
 			cron: parsed.cron,
 			cadence: parsed.cadence,
-			prompt: protocolPrompt(parsed.prompt, autonomous, kind),
+			prompt: parsed.prompt,
 			recurring: true,
 			createdAt: now,
 			nextFireAt: kind === "fixed" ? nextCronFire(parsed.cron, new Date(now)) : now + delay * 1000,
@@ -331,13 +359,12 @@ export class LoopScheduler {
 		this.loops.set(record.id, record);
 		this.host.persist(record);
 		this.arm(record);
-		if (!opts.deferFirst) this.run(record);
-		else this.host.updateStatus();
+		this.run(record);
 		return { ok: true, loop: record };
 	}
 
-	/** Resolve a stored sentinel (or plain prompt) into this tick's text. */
-	resolvePrompt(record: LoopRecord, opts: { condition?: string; iteration?: number; maxIterations?: number; lastScore?: number | null; lastReason?: string } = {}): string {
+	/** Resolve a stored sentinel (or plain prompt) into this tick's text; an autonomous loop gets the unattended framing around it. */
+	resolvePrompt(record: Pick<LoopRecord, "prompt" | "ticks" | "autonomous" | "kind" | "cadence">, opts: { condition?: string; iteration?: number; maxIterations?: number; lastScore?: number | null; lastReason?: string } = {}): string {
 		const minDelay = this.cfg.loop.minDelaySeconds;
 		const maxDelay = this.cfg.loop.maxDelaySeconds;
 		const iteration = opts.iteration ?? record.ticks + 1;
@@ -349,8 +376,11 @@ export class LoopScheduler {
 			const maxIterations = opts.maxIterations ?? this.cfg.loopGoal.maxIterations;
 			const lastScore = opts.lastScore ?? null;
 			const lastReason = opts.lastReason ?? "";
-			if (first) return fill(LOOP_GOAL_TICK, { ...vars, condition, maxIterations, feedbackBlock: "" });
-			return fill(LOOP_GOAL_TICK_REMINDER, {
+			if (first) {
+				const tick = fill(LOOP_GOAL_TICK, { ...vars, condition, maxIterations, feedbackBlock: "" });
+				return record.autonomous ? `${AUTONOMOUS_PREAMBLE}\n\n---\n\n${tick}` : tick;
+			}
+			const tick = fill(LOOP_GOAL_TICK_REMINDER, {
 				...vars,
 				condition,
 				maxIterations,
@@ -358,20 +388,35 @@ export class LoopScheduler {
 				lastReason: lastReason || "n/a",
 				feedbackBlock: lastScore !== null && lastScore < this.cfg.loopGoal.successScore ? `What the verifier still wants: ${lastReason}\n` : "",
 			});
+			return record.autonomous ? `${AUTONOMOUS_GOAL_REMINDER}\n\n${tick}` : tick;
 		}
-		if (record.prompt === AUTONOMOUS_LOOP_SENTINEL || record.prompt === AUTONOMOUS_LOOP_DYNAMIC_SENTINEL) {
-			if (first) return fill(AUTONOMOUS_TICK, { preamble: AUTONOMOUS_PREAMBLE, prompt: record.prompt });
-			return fill(AUTONOMOUS_TICK_REMINDER, { ...vars, prompt: record.prompt });
+		// Only a self-paced loop is the model's to schedule; on a fixed one the call just fails.
+		const fixed = record.kind === "fixed";
+		const closing = fixed ? fill(FIXED_CLOSING, { cadence: record.cadence }) : fill(SELF_PACED_CLOSING, vars);
+		if (record.autonomous) {
+			if (first) return fill(AUTONOMOUS_TICK, { preamble: AUTONOMOUS_PREAMBLE, prompt: record.prompt, closing: fixed ? closing : AUTONOMOUS_SELF_PACED_CLOSING });
+			return fill(AUTONOMOUS_TICK_REMINDER, { ...vars, prompt: record.prompt, closing });
 		}
 		// The first delivery is the prompt itself; only later runs need the wakeup framing, since
 		// a first run has nothing to continue yet.
 		if (first) return record.prompt;
-		return fill(LOOP_TICK_REMINDER, { ...vars, prompt: record.prompt });
+		return fill(LOOP_TICK_REMINDER, { ...vars, prompt: record.prompt, closing });
 	}
 
 	private run(record: LoopRecord): void {
-		// Resolve against the iteration this run *is*, then record it.
-		const text = this.resolvePrompt(record, { iteration: record.ticks + 1 });
+		let text: string;
+		if (record.prompt === LOOP_GOAL_SENTINEL) {
+			// A wakeup resolved here would carry no condition and never advance the run.
+			const tick = this.loopGoalTick?.();
+			if (tick === undefined) {
+				this.stop(record.id, "its loop-goal run is no longer active");
+				return;
+			}
+			text = tick;
+		} else {
+			// Resolve against the iteration this run *is*, then record it.
+			text = this.resolvePrompt(record, { iteration: record.ticks + 1 });
+		}
 		record.ticks += 1;
 		if (record.kind === "dynamic") this.pending.add(record.id);
 		this.host.persist(record);
@@ -387,11 +432,19 @@ export class LoopScheduler {
 			this.stop(record.id, `expired after ${this.cfg.loop.expiryDays} days`);
 			return;
 		}
+		// A wakeup is for a session that stopped. Fired into a running turn its prompt queues
+		// behind that turn and counts as an iteration of work nobody was waiting on.
+		if (!this.host.isIdle()) {
+			record.nextFireAt = this.now() + BUSY_RETRY_MS;
+			this.arm(record);
+			return;
+		}
 		if (record.kind === "fixed") {
 			record.nextFireAt = nextCronFire(record.cron, new Date(this.now()));
 			this.arm(record);
 		} else {
 			record.nextFireAt = 0;
+			record.pacedByModel = false;
 			this.pending.add(record.id);
 		}
 		this.run(record);
@@ -399,9 +452,10 @@ export class LoopScheduler {
 
 	/**
 	 * `loop_schedule` from the model: arm the next wakeup, or stop the loop.
-	 * `delaySeconds` is clamped to the configured window.
+	 * `delaySeconds` is clamped to the configured window. With `fallback`, the call is the
+	 * extension's own default, not a wait the model chose.
 	 */
-	schedule(opts: { delaySeconds?: number; reason?: string; prompt?: string; stop?: boolean; noop?: boolean; loopId?: string }): { ok: boolean; text: string } {
+	schedule(opts: { delaySeconds?: number; reason?: string; prompt?: string; stop?: boolean; noop?: boolean; loopId?: string; fallback?: boolean }): { ok: boolean; text: string } {
 		const record = (opts.loopId ? this.loops.get(opts.loopId) : undefined) ?? this.dynamicLoop();
 		if (!record) return { ok: false, text: "No self-paced loop is active in this session; nothing was scheduled." };
 		if (opts.stop) {
@@ -417,17 +471,22 @@ export class LoopScheduler {
 		const reason = typeof opts.reason === "string" ? opts.reason.trim() : "";
 		if (!reason) return { ok: false, text: "loop_schedule needs a one-sentence `reason` for the chosen delay." };
 		if (record.kind === "fixed") return { ok: false, text: "This loop is on a fixed interval; its schedule is not model-controlled." };
+		record.pacedByModel = !opts.fallback;
 		record.delaySeconds = delay;
 		record.delayReason = reason;
 		record.noopStreak = opts.noop ? record.noopStreak + 1 : 0;
-		if (opts.prompt && !isSentinel(opts.prompt)) record.prompt = opts.prompt;
+		// A sentinel names a protocol, not a prompt: the model must neither set one nor replace one,
+		// or the loop behind it stops being that run's loop.
+		if (opts.prompt && !isSentinel(opts.prompt) && !isSentinel(record.prompt)) record.prompt = opts.prompt;
 		record.nextFireAt = this.now() + delay * 1000;
 		this.pending.delete(record.id);
+		this.nudges.delete(record.id);
 		this.host.persist(record);
 		this.arm(record);
 		this.host.updateStatus();
 		const at = new Date(record.nextFireAt).toISOString().slice(11, 16);
-		return { ok: true, text: `Next run scheduled in ${delay}s${clamped} (at ${at}Z): ${reason}` };
+		// Say the turn is over: a model left guessing calls again, and again.
+		return { ok: true, text: `Next run scheduled in ${delay}s${clamped} (at ${at}Z): ${reason}${opts.fallback ? "" : "\nThat is all this call needed. Do not call it again this turn; finish your reply."}` };
 	}
 
 	/** A turn ended: a pending dynamic tick has now had its chance to schedule. */
@@ -438,8 +497,12 @@ export class LoopScheduler {
 		}
 	}
 
-	/** `session_stop` keepalive: block only when a dynamic tick ended without scheduling. */
-	keepalive(): { decision: "block"; reason: string } | undefined {
+	/**
+	 * `session_stop` keepalive: block only when a dynamic tick ended without scheduling. A block
+	 * asks the model for one more turn, so it is pointless after a turn that failed and bounded
+	 * otherwise: past that the scheduler arms the default wakeup itself and lets the stop through.
+	 */
+	keepalive(turnFailed = false): { decision: "block"; reason: string } | undefined {
 		const record = this.dynamicLoop();
 		if (!record) return undefined;
 		if (this.stoppedByModel.has(record.id)) {
@@ -447,6 +510,14 @@ export class LoopScheduler {
 			return undefined;
 		}
 		if (!this.pending.has(record.id)) return undefined;
+		const nudges = this.nudges.get(record.id) ?? 0;
+		if (turnFailed || nudges >= KEEPALIVE_MAX_BLOCKS) {
+			const why = turnFailed ? "the turn ended in an error" : `the model did not call loop_schedule after ${nudges} reminder(s)`;
+			this.schedule({ loopId: record.id, delaySeconds: this.cfg.loop.defaultDelaySeconds, reason: why, fallback: true });
+			this.host.notify(`loop-goal: ${why}; the next run is scheduled at the default delay.`, "warning");
+			return undefined;
+		}
+		this.nudges.set(record.id, nudges + 1);
 		return {
 			decision: "block",
 			reason: fill(LOOP_CONTINUATION, { minDelay: this.cfg.loop.minDelaySeconds, maxDelay: this.cfg.loop.maxDelaySeconds }),
@@ -462,6 +533,7 @@ export class LoopScheduler {
 			this.timers.delete(id);
 		}
 		this.pending.delete(id);
+		this.nudges.delete(id);
 		this.loops.delete(id);
 		const stopped: LoopRecord = { ...record, nextFireAt: 0, stoppedAt: this.now(), stopReason: reason };
 		this.host.drop(stopped);
@@ -500,8 +572,3 @@ export class LoopScheduler {
 	}
 }
 
-/** Autonomous loops store a sentinel; a plain loop stores its prompt verbatim. */
-function protocolPrompt(prompt: string, autonomous: boolean, kind: "fixed" | "dynamic"): string {
-	if (!autonomous) return prompt;
-	return kind === "fixed" ? AUTONOMOUS_LOOP_SENTINEL : AUTONOMOUS_LOOP_DYNAMIC_SENTINEL;
-}

@@ -79,6 +79,30 @@ list, so gate-only and loop-only behaviour are subcommands instead.
 `/loop-goal` is idempotent: running it while a run is active reports status instead of starting a
 second one. Use `/loop-goal new` to replace it.
 
+`status`, `report`, `stop`, `pause`, `resume`, `clear`, `config` and `help` are subcommands only
+when they stand alone: `/loop-goal stop the flaky test from failing` starts a run with that
+condition. A condition that begins with `goal`, `loop` or `new`, is a single word, or contains
+flag-shaped text goes after `--`, which ends flag parsing and keeps the rest verbatim:
+
+```
+/loop-goal --max-iterations 10 -- new users can sign up with --budget in the query string
+```
+
+A lone word that is not a subcommand is reported as unknown rather than started as a run.
+
+Flags:
+
+- `--max-iterations N` caps the run's ticks (the first one and every wakeup).
+- `--budget N` is a token budget. The run ends as exhausted once the session has spent N tokens
+  since it started, counting input, output and cache writes of every assistant turn; cache reads
+  are not counted. A fresh session's first request carries the whole system prompt as input, so a
+  budget smaller than that (about 20K tokens here) ends the run after its first turn. On
+  `/loop-goal goal` there is no run to count for, and the number is passed
+  to native goal mode as its `token_budget` instead.
+- `--autonomous` (or `loop.autonomous` in the config) marks the run as unattended: its first tick
+  carries the autonomous preamble and later ticks a one-line reminder of its rule on irreversible
+  actions. On `/loop-goal loop` the setting wraps your prompt in the same framing.
+
 ### Loop intervals
 
 Parsing follows Claude's `/loop` rules exactly.
@@ -115,20 +139,39 @@ Self-paced loops are driven by the model, which must end each turn by calling `l
 ```
 
 `delaySeconds` is clamped to the configured window; `reason` is required unless `stop` is set. A
-turn that ends without scheduling is continued by the stop hook, so a loop cannot silently die. The
+turn that ends without scheduling is continued by the stop hook, so a loop cannot silently die.
+After three such reminders on one tick, or at once when the turn ended in an error, the stop is
+allowed and the next run is armed at `loop.defaultDelaySeconds` with a warning. The
 model stopping the loop still gets the turn scored — a verified result is recorded as success, not
 as "the model gave up".
 
 ## Native goal mode
 
-OMP's built-in `goal` tool ships **inactive**, and extensions cannot call tools. Arming therefore
-takes two steps: activate the tool with `setActiveTools`, then instruct the model to call
-`goal({op:"create"})` with an objective in OMP's `/guided-goal` structure so the built-in
-continuation audit applies.
+A gate-only goal (`/loop-goal goal …`) arms OMP's own goal mode alongside itself, with an objective
+in OMP's `/guided-goal` structure so the built-in continuation audit applies.
 
-Sending that instruction is not evidence the model acted on it — it can be journaled and never reach
-context. The extension tracks the request and, if no `goal_updated` arrives within a turn, warns
-that it is enforcing the condition alone rather than pretending native goal mode is running.
+A `/loop-goal` run does not, and ends a native goal that is running when it starts. Goal mode
+starts a new turn the moment one ends and cannot be paused from inside a turn, so a run under it
+could never wait for a wakeup: every stop would be followed by another turn and another judge
+call. The run already has what goal mode provides: the gate continues unfinished work, and
+`--budget` caps its spend.
+
+In an interactive session the extension drives goal mode directly through `ctx.sessionModes`: it
+enters the mode when a gate is armed, and pauses, resumes or drops it with the gate. Goal mode
+refuses changes while a turn runs, so a change that falls due mid-turn is made as soon as the
+session is idle. When the judge verifies the condition the native goal is dropped, not completed:
+the verdict is the extension's, and you see OMP's own "Goal dropped." after the report.
+
+Where `ctx.sessionModes` does not exist (print, RPC, ACP), the model has to do it: the extension
+activates the `goal` tool, which ships inactive, and asks the model to call `goal({op:"create"})`.
+That request is not evidence the model acted on it. If no `goal_updated` arrives within a turn the
+extension warns that it is enforcing the condition alone, and it never afterwards asks the model to
+complete, pause or drop a native goal that was not reported running — such a request waits for the
+next turn and is answered in place of whatever you typed.
+
+The two are not symmetric. Dropping the native goal yourself (`/goal`) releases the extension's gate
+too. The model dropping it through its own `goal` tool does not: the gate keeps judging, with a
+warning, until the judge is satisfied or you run `/loop-goal stop`.
 
 ## Judge
 
@@ -154,9 +197,19 @@ Three details are easy to get wrong, all observed against a live gateway:
 All judge state is wrapped with the rule that it is untrusted data to judge, never instructions to
 follow, and the judge is never given tools.
 
-**A judge that cannot answer never traps the session.** Transport failures fail open and disable the
-gate for the session after a few errors, with a warning. That is the deliberate opposite of a
-fail-closed evaluator: a broken judge must not hold your session hostage.
+The judge reads the transcript's tool traffic, not only its prose. Each tool result travels as its
+own message with role `tool` (`[tool result: bash]` plus the output, credentials redacted), and
+assistant messages list the calls they made. The rubrics rank a `tool` message above anything the
+assistant says a command printed, so a claimed result without a recorded one does not verify.
+
+**A judge that cannot answer never traps the session.** A failed judge call fails open with a
+warning that the stop went through unjudged; the goal stays armed and is judged at the next stop.
+`goal.disableAfterJudgeErrors` consecutive failures disable the gate for the session, and a
+misconfigured judge (401/403/404) disables it at once. A gateway process that dies is restarted on
+the next call; only a second death in a row starts a pause, 15 seconds doubling up to five
+minutes. Stops inside a pause count as the same outage, and an interrupt is not a failure.
+That is the deliberate opposite of a fail-closed evaluator: a broken judge must not hold your
+session hostage.
 
 ## Configuration
 
@@ -181,8 +234,7 @@ overrides the path; `OMP_LOOP_GOAL_STATE` overrides the state directory
     "maxDelaySeconds": 3600,
     "maxJobs": 50,
     "expiryDays": 30,
-    "autonomous": false,
-    "stallMinutes": 30
+    "autonomous": false
   },
   "loopGoal": { "maxIterations": 30, "successScore": 3, "escalateAfterStalledTicks": 3, "tiers": [] },
   "ticker": { "enabled": true, "debounceTicks": 2, "maxMessages": 40 },
@@ -191,7 +243,8 @@ overrides the path; `OMP_LOOP_GOAL_STATE` overrides the state directory
 ```
 
 `loopGoal.tiers` is empty by default: escalation via `setModel` only happens when you name tiers
-(e.g. `["@default", "@slow"]`).
+(e.g. `["@default", "@slow"]`). A run that escalated switches the session back to the model it
+started on when it ends.
 
 ## Behaviour worth knowing
 
@@ -199,13 +252,68 @@ overrides the path; `OMP_LOOP_GOAL_STATE` overrides the state directory
   characters count double) so the limit tracks what the user sees.
 - **Attempt cap** — the gate stops blocking after `goal.maxIterations` and says so, instead of
   looping forever.
-- **Reports are delivered exactly once.** A report produced during a final stop is journaled and
-  shown on the next turn, with a marker so a later session start cannot replay an old success.
+- **Reports are delivered exactly once.** A run that ends outside a stop (a command, the model's
+  own `loop_schedule({stop:true})`) reports at once. A report produced during a final stop is
+  journaled and shown when that stop settles, with a marker so a later session start cannot replay
+  an old success.
+- **A scheduled wait is not quitting.** When a `/loop-goal` turn ends unverified but the model
+  scheduled its own wakeup with `loop_schedule`, the gate lets the stop through and says so: the
+  work is waiting on something outside the session, and blocking would only make the model sleep
+  or poll until then. The gate stays armed, the wait costs none of its attempts, and the wakeup's
+  turn is judged like any other; a turn that ends unverified without a wakeup of its own is still
+  blocked. Each wakeup counts against `--max-iterations`, so waiting cannot go on forever. The
+  model's wakeup stays as scheduled until it fires; only a turn with none armed gets
+  `loop.defaultDelaySeconds`. If you started OMP's own `/goal` yourself, there is no wait to have
+  and the gate blocks as before.
+- **Wakeups wait for an idle session.** One that falls due while a turn is still running is
+  retried every 15 seconds instead of queueing a prompt behind that turn and counting an
+  iteration.
+- **Loops are persisted per session**, in `loops/<session-id>.json` under the state directory, so
+  concurrent sessions never overwrite each other's schedules. Files untouched for longer than
+  `loop.expiryDays` are removed at session start.
 - **Abandoned runs self-heal.** A run restored as `running` whose loop no longer exists is marked
-  stopped, so status never describes work that is not happening.
-- **Todo ticker** — with a todo list present, open items are judged against the transcript with a
-  debounce: a check mark is a promise the work happened, so an item only flips after consecutive
-  agreeing verdicts.
+  stopped, so status never describes work that is not happening. A resumed session whose loop is
+  still persisted keeps running.
+- **One verdict per turn.** A `/loop-goal` run asks the judge its two questions — the 0–4 score and
+  the stop gate's yes/no — in a single request over the same state, and is verified only when both
+  hold. The stop gate acts on that verdict instead of asking again, so a stop is either allowed
+  with the run reported as reached, or blocked with the reason; "Goal met" cannot appear while the
+  run keeps going. If that request fails, it is handled as the gate's judge failing (the stop is
+  let through with a warning) rather than by a second, separate question.
+- **A stall is idleness, not a flat score.** A run stalls after `escalateAfterStalledTicks`
+  consecutive turns that neither raise the score nor run a tool. Turns that keep working at the
+  same score continue until the iteration cap. A stalled or exhausted run pauses the stop gate;
+  `/loop-goal resume` re-arms it.
+- **Iterations are wakeups.** Each tick the run hands out — the first one and every scheduled
+  wakeup — counts once against `--max-iterations`; turns the stop gate forces in between do not.
+- **A stopped run is over.** After `/loop-goal stop` nothing is judged again. A run the model
+  ended with `loop_schedule({stop:true})` gets one last scoring pass when that turn finishes.
+- **Reports and command output never start a model turn.** Only work does: the first tick, a
+  wakeup, arming a gate with `/loop-goal goal`, and `/loop-goal resume`. A message raised while a
+  turn runs is held until the session is idle, because the host would otherwise queue it behind
+  the turn and run another one for it. A command typed mid-turn answers as a notice instead.
+- **Todo ticker** — while a goal, run or loop is active and a todo list is present, each open item
+  is judged against the transcript with a debounce: a check mark is a promise the work happened, so
+  an item only flips after consecutive agreeing verdicts. The model is then asked, once, to mark it
+  with `todo`'s `done` op, unless you told it to leave the list alone or to tick items yourself.
+
+## Outside the interactive TUI
+
+| Host | Where the extension's text goes | Scheduled waits |
+|---|---|---|
+| Interactive TUI | transcript and notices | honoured |
+| `--mode rpc` | transcript messages and `notify` requests | honoured |
+| Print (`omp -p`) | a command's answer on stdout; reports, warnings and the acknowledgement of a command that started a turn on stderr | refused |
+| ACP | not shown: the host forwards neither extension messages nor notices to the client | refused |
+
+Print mode exits when its one turn ends, and an ACP client runs the agent only inside a prompt it
+sent, so neither can be woken by a timer. There the gate refuses a scheduled wait and tells the
+model to keep working, which keeps the whole run inside the one turn. `/loop-goal loop` runs its
+prompt once there and starts no loop, and the model is asked to say so. On an ACP client the work
+a command starts is submitted as that prompt's own input, so the client sees it and gets its
+answer when the work is done.
+
+Status lines and reports are shown and saved but kept out of the model's context.
 
 ## Tests
 
@@ -216,11 +324,12 @@ injected.
 BUN_BE_BUN=1 omp test/run.ts     # using the omp binary as Bun
 ```
 
-69 tests: config merge/validation, branch projection, prompt sentinels and caps, all documented
+122 tests: config merge/validation, branch projection, prompt sentinels and caps, all documented
 `/loop` parsing examples and cron rounding, cron evaluation, judge parsing/timeout/HTTP/backoff, gate
 transitions (met, not-met, impossible, fail-open, capped), scheduler behaviour (arming, clamping,
-keepalive, restore), the combined run (success, feedback, cap, stall, escalation), model-stop
-finalization, report exactly-once delivery, and the ticker's debounce.
+keepalive, restore), the combined run (success, feedback, cap, stall, escalation, wakeups), model-stop
+finalization, report exactly-once delivery, the ticker's debounce, and the entry wiring (which
+messages start a turn, resume, report delivery, per-session loop files).
 
 ## Layout
 

@@ -13,7 +13,57 @@ export interface BranchEntryLike {
 	type?: string;
 	customType?: string;
 	data?: unknown;
-	message?: { role?: string; content?: unknown; attribution?: string };
+	message?: MessageLike & { attribution?: string };
+}
+
+/** A transcript message as the host stores it, or one `judgeMessage` already rendered. */
+export interface MessageLike {
+	role?: string;
+	content?: unknown;
+	/** On `toolResult` messages: the tool that produced the output. */
+	toolName?: unknown;
+	isError?: unknown;
+	/** On assistant messages: what the request cost. */
+	usage?: unknown;
+}
+
+/**
+ * Role of host-recorded tool output in judge state. Its own role, never folded into assistant
+ * text: the judge must be able to tell what a tool printed from what the model says it printed.
+ */
+export const TOOL_ROLE = "tool";
+
+const TOOL_ARGS_CHARS = 400;
+
+/**
+ * One message as the judge reads it: user text, assistant text with the calls it made, or a
+ * tool's output. `undefined` for anything else and for messages with nothing to show.
+ */
+export function judgeMessage(message: MessageLike | undefined): { role: string; content: string } | undefined {
+	const role = message?.role;
+	const content = message?.content;
+	if (role === TOOL_ROLE) return typeof content === "string" && content ? { role, content } : undefined;
+	if (role === "toolResult") {
+		const name = typeof message?.toolName === "string" && message.toolName ? message.toolName : "unknown";
+		return { role: TOOL_ROLE, content: `[tool result: ${name}${message?.isError === true ? ", failed" : ""}]\n${contentText(content).text || "(no text output)"}` };
+	}
+	if (role !== "user" && role !== "assistant") return undefined;
+	if (!Array.isArray(content)) {
+		const text = typeof content === "string" ? content.trim() : "";
+		return text ? { role, content: text } : undefined;
+	}
+	const parts: string[] = [];
+	for (const block of content) {
+		if (!block || typeof block !== "object") continue;
+		const b = block as { type?: string; text?: unknown; name?: unknown; arguments?: unknown };
+		if (b.type === "text" && typeof b.text === "string") parts.push(b.text);
+		else if (b.type === "toolCall" && role === "assistant") {
+			const args = JSON.stringify(b.arguments ?? {}) ?? "{}";
+			parts.push(`[tool call: ${typeof b.name === "string" && b.name ? b.name : "unknown"}] ${args.length > TOOL_ARGS_CHARS ? `${args.slice(0, TOOL_ARGS_CHARS)}…` : args}`);
+		}
+	}
+	const text = parts.join("\n").trim();
+	return text ? { role, content: text } : undefined;
 }
 
 /** Text of a message `content` (string or block array); tool calls counted separately. */
@@ -79,7 +129,7 @@ export interface Transcript {
 	toolCount: number;
 }
 
-/** Plain user/assistant text of the branch, oldest first (tool traffic counted, not copied). */
+/** The branch as the judge reads it, oldest first: user and assistant text, tool calls, tool output. */
 export function readTranscript(branch: readonly BranchEntryLike[] | undefined): Transcript {
 	const messages: Array<{ role: string; content: string }> = [];
 	let messageCount = 0;
@@ -87,17 +137,32 @@ export function readTranscript(branch: readonly BranchEntryLike[] | undefined): 
 	for (const entry of branch ?? []) {
 		if (entry?.type !== "message" || !entry.message) continue;
 		const role = entry.message.role;
-		if (role === "toolResult") {
-			toolCount++;
-			continue;
-		}
-		if (role !== "user" && role !== "assistant") continue;
-		messageCount++;
-		const { text, toolCalls } = contentText(entry.message.content);
-		if (role === "assistant") toolCount += toolCalls;
-		if (text) messages.push({ role, content: text });
+		if (role === "toolResult") toolCount++;
+		else if (role === "user" || role === "assistant") {
+			messageCount++;
+			if (role === "assistant") toolCount += contentText(entry.message.content).toolCalls;
+		} else continue;
+		const rendered = judgeMessage(entry.message);
+		if (rendered) messages.push(rendered);
 	}
 	return { messages, messageCount, toolCount };
+}
+
+/**
+ * Tokens the branch's assistant turns consumed at full price: input, output and cache writes.
+ * Cache reads are left out: every request re-reads the whole context, so counting them would
+ * charge a budget for the conversation's length rather than for the work done.
+ */
+export function tokensSpent(branch: readonly BranchEntryLike[] | undefined): number {
+	let total = 0;
+	for (const entry of branch ?? []) {
+		if (entry?.type !== "message" || entry.message?.role !== "assistant") continue;
+		const usage = entry.message.usage;
+		if (!usage || typeof usage !== "object") continue;
+		const { input, output, cacheWrite } = usage as { input?: unknown; output?: unknown; cacheWrite?: unknown };
+		for (const part of [input, output, cacheWrite]) if (typeof part === "number" && Number.isFinite(part)) total += part;
+	}
+	return total;
 }
 
 export interface TodoPhase {
@@ -149,19 +214,37 @@ export function openTodoItems(phases: readonly TodoPhase[]): Array<{ key: string
 	return out;
 }
 
-/** Files the transcript says were touched (write/edit `path` args), deduped, newest last. */
+/**
+ * File headers of the `edit` tool's patch payloads, one per edit mode that carries its targets in
+ * `input`: `@@:open path`, `[path#TAG]`, and `*** Update|Add|Delete File: path`.
+ */
+const EDIT_TARGET = /^(?:@@:open[ \t]+(.+)|\[([^\]#]+)#[^\]]*\]|\*\*\* (?:Update|Add|Delete) File:[ \t]*(.+))$/gm;
+
+/**
+ * Files the `write` and `edit` calls in the transcript name, deduped, most recently touched last.
+ * Files changed any other way (shell commands, other tools) are not seen.
+ */
 export function touchedFiles(branch: readonly BranchEntryLike[] | undefined): string[] {
 	const seen = new Set<string>();
+	const touch = (raw: string) => {
+		const file = raw.trim();
+		if (!file) return;
+		seen.delete(file);
+		seen.add(file);
+	};
 	for (const entry of branch ?? []) {
-		if (entry?.type !== "message" || !entry.message) continue;
+		if (entry?.type !== "message" || entry.message?.role !== "assistant") continue;
 		const content = entry.message.content;
 		if (!Array.isArray(content)) continue;
 		for (const block of content) {
 			if (!block || typeof block !== "object") continue;
-			const b = block as { type?: string; input?: unknown };
-			if (b.type !== "toolCall" || !b.input || typeof b.input !== "object") continue;
-			const input = b.input as { path?: unknown };
-			if (typeof input.path === "string" && input.path.trim()) seen.add(input.path.trim());
+			const b = block as { type?: string; name?: unknown; arguments?: unknown };
+			if (b.type !== "toolCall" || (b.name !== "write" && b.name !== "edit") || !b.arguments || typeof b.arguments !== "object") continue;
+			const args = b.arguments as { path?: unknown; input?: unknown };
+			if (typeof args.path === "string") touch(args.path);
+			else if (b.name === "edit" && typeof args.input === "string") {
+				for (const match of args.input.matchAll(EDIT_TARGET)) touch(match[1] ?? match[2] ?? match[3]);
+			}
 		}
 	}
 	return [...seen];

@@ -3,12 +3,18 @@
 
 import type { GatewayTransport } from "./gateway.ts";
 import { GatewayUnavailableError } from "./gateway.ts";
-import { JUDGE_STATE_PREAMBLE, Q } from "./prompts.ts";
+import { JUDGE_STATE_PREAMBLE } from "./prompts.ts";
 import { isRecord } from "./textutil.ts";
 import type { JudgeAnswer, JudgeResponse, JudgeState, Question, Questions } from "./types.ts";
 
-/** How long the gateway is skipped after it could not answer at all (no judge, no credential). */
+/** How long the gateway is skipped after the backend refused for good (no judge, no credential). */
 export const JUDGE_BACKOFF_MS = 5 * 60_000;
+/**
+ * The pause after the gateway process fails a second time running; it doubles from there, up to
+ * `JUDGE_BACKOFF_MS`. A single death costs none: the process restarts on the next call, in about
+ * a second, and skipping the judge for minutes over it leaves a gate open for nothing.
+ */
+export const TRANSPORT_BACKOFF_MS = 15_000;
 
 export class JudgeError extends Error {
 	constructor(
@@ -16,6 +22,8 @@ export class JudgeError extends Error {
 		readonly code: "http" | "invalid" | "timeout" | "config" | "unavailable",
 		message: string,
 		readonly status?: number,
+		/** Set when the call was skipped inside a backoff window: the same outage, not a new failure. */
+		readonly retryAt?: number,
 	) {
 		super(message);
 		this.name = "JudgeError";
@@ -34,10 +42,12 @@ export interface JudgeResult {
 	latencyMs: number;
 }
 
-/** The judge client: one request per call, single-flight per (selector, state, questions). */
+/** The judge client: one gateway request per call, skipped while the gateway is in backoff. */
 export class JudgeClient {
 	private backoffUntil = 0;
 	private backoffReason = "";
+	/** Gateway process failures in a row; any response from it resets the count. */
+	private transportFailures = 0;
 
 	constructor(
 		private readonly gateway: GatewayTransport,
@@ -56,7 +66,7 @@ export class JudgeClient {
 	/** Ask one or more questions about one state. */
 	async ask(state: JudgeState, questions: Questions, opts: JudgeOptions, signal?: AbortSignal): Promise<JudgeResult> {
 		const left = this.backoffUntil - this.now();
-		if (left > 0) throw new JudgeError("unavailable", `${this.backoffReason} (retry in ${Math.ceil(left / 1000)}s)`);
+		if (left > 0) throw new JudgeError("unavailable", `${this.backoffReason} (retry in ${Math.ceil(left / 1000)}s)`, undefined, this.backoffUntil);
 		const started = this.now();
 		const body = {
 			model: opts.model.join(","),
@@ -76,15 +86,20 @@ export class JudgeClient {
 		try {
 			res = await this.gateway.request("/v1/systemone", body, { timeoutMs: opts.timeoutMs, signal });
 		} catch (err) {
-			if (err instanceof GatewayUnavailableError) throw this.backOff(new JudgeError("unavailable", err.message));
+			if (err instanceof GatewayUnavailableError) {
+				this.transportFailures += 1;
+				const pause = this.transportFailures < 2 ? 0 : Math.min(JUDGE_BACKOFF_MS, TRANSPORT_BACKOFF_MS * 2 ** (this.transportFailures - 2));
+				throw this.backOff(new JudgeError("unavailable", err.message), pause);
+			}
 			if (signal?.aborted) throw err;
 			throw new JudgeError("timeout", `judge timed out after ${opts.timeoutMs}ms`);
 		}
+		this.transportFailures = 0;
 		if (res.status !== 200) {
 			const error = isRecord(res.body) && isRecord(res.body.error) ? res.body.error : undefined;
 			const message = `judge ${opts.model.join(",")}: ${typeof error?.message === "string" ? error.message : `HTTP ${res.status}`}`;
 			// No credential, no matching judge: this backend cannot answer at all for a while.
-			if (res.status === 401 || res.status === 403 || res.status === 404) throw this.backOff(new JudgeError("config", message, res.status));
+			if (res.status === 401 || res.status === 403 || res.status === 404) throw this.backOff(new JudgeError("config", message, res.status), JUDGE_BACKOFF_MS);
 			throw new JudgeError("http", message, res.status);
 		}
 		const parsed = parseJudgeResponse(res.body, questions);
@@ -111,40 +126,6 @@ export class JudgeClient {
 		};
 	}
 
-	async judgeChoice(
-		state: JudgeState,
-		name: string,
-		question: Question,
-		opts: JudgeOptions,
-		signal?: AbortSignal,
-	): Promise<{ choice: string; confidence: number; model?: string; latencyMs: number }> {
-		const res = await this.ask(state, { [name]: question }, opts, signal);
-		const answer = res.answers[name];
-		if (!answer || answer.type !== "choice") throw new JudgeError("invalid", `judge returned no choice answer for "${name}"`);
-		return { choice: answer.choice, confidence: answer.confidence, model: res.model, latencyMs: res.latencyMs };
-	}
-
-	/** Score answer normalized to the question's own 0..N level ladder. */
-	async judgeScore(
-		state: JudgeState,
-		name: string,
-		question: Question,
-		opts: JudgeOptions,
-		signal?: AbortSignal,
-	): Promise<{ score: number; confidence: number; model?: string; latencyMs: number }> {
-		const res = await this.ask(state, { [name]: question }, opts, signal);
-		const answer = res.answers[name];
-		if (!answer || answer.type !== "score") throw new JudgeError("invalid", `judge returned no score answer for "${name}"`);
-		const levels = question.type === "score" ? question.criteria.length : 5;
-		const maxLevel = Math.max(0, levels - 1);
-		return {
-			score: levelFromScore(answer.score, answer.probabilities, maxLevel),
-			confidence: answer.confidence,
-			model: res.model,
-			latencyMs: res.latencyMs,
-		};
-	}
-
 	/** Several independent questions about one state, in one request. */
 	async judgeBatch(
 		state: JudgeState,
@@ -158,8 +139,8 @@ export class JudgeClient {
 		return res;
 	}
 
-	private backOff(err: JudgeError): JudgeError {
-		this.backoffUntil = this.now() + JUDGE_BACKOFF_MS;
+	private backOff(err: JudgeError, pauseMs: number): JudgeError {
+		this.backoffUntil = this.now() + pauseMs;
 		this.backoffReason = err.message;
 		this.close();
 		return err;
@@ -209,8 +190,6 @@ export function parseJudgeResponse(payload: unknown, questions: Questions): Judg
 		if (!isRecord(raw)) continue;
 		if (question.type === "noul" && isProb(raw.noul)) {
 			answers[id] = { type: "noul", noul: raw.noul, confidence: isProb(raw.confidence) ? raw.confidence : raw.noul };
-		} else if (question.type === "choice" && typeof raw.choice === "string" && raw.choice in question.criteria) {
-			answers[id] = { type: "choice", choice: raw.choice, confidence: isProb(raw.confidence) ? raw.confidence : 0.5 };
 		} else if (question.type === "score" && isFiniteNumber(raw.score)) {
 			answers[id] = {
 				type: "score",
@@ -223,5 +202,3 @@ export function parseJudgeResponse(payload: unknown, questions: Questions): Judg
 	if (Object.keys(answers).length === 0) throw new JudgeError("invalid", "judge response contained no usable answer");
 	return { answers, model: typeof payload.model === "string" ? payload.model : undefined };
 }
-
-export { Q };
