@@ -18,8 +18,8 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
-      # The suite needs no dependencies and no OMP: it runs on the Bun that OMP embeds.
+      # The suite needs no dependencies and no OMP: it runs on the Bun that OMP 19.6.1 embeds.
       - uses: oven-sh/setup-bun@v2
         with:
-          bun-version: latest
+          bun-version: "1.4.5"
       - run: bun test/run.ts
