@@ -79,6 +79,17 @@ list, so gate-only and loop-only behaviour are subcommands instead.
 `/loop-goal` is idempotent: running it while a run is active reports status instead of starting a
 second one. Use `/loop-goal new` to replace it.
 
+`status`, `report`, `stop`, `pause`, `resume`, `clear`, `config` and `help` are subcommands only
+when they stand alone: `/loop-goal stop the flaky test from failing` starts a run with that
+condition. A condition that begins with `goal`, `loop` or `new`, is a single word, or contains
+flag-shaped text goes after `--`, which ends flag parsing and keeps the rest verbatim:
+
+```
+/loop-goal --max-iterations 10 -- new users can sign up with --budget in the query string
+```
+
+A lone word that is not a subcommand is reported as unknown rather than started as a run.
+
 ### Loop intervals
 
 Parsing follows Claude's `/loop` rules exactly.
@@ -115,7 +126,9 @@ Self-paced loops are driven by the model, which must end each turn by calling `l
 ```
 
 `delaySeconds` is clamped to the configured window; `reason` is required unless `stop` is set. A
-turn that ends without scheduling is continued by the stop hook, so a loop cannot silently die. The
+turn that ends without scheduling is continued by the stop hook, so a loop cannot silently die.
+After three such reminders on one tick, or at once when the turn ended in an error, the stop is
+allowed and the next run is armed at `loop.defaultDelaySeconds` with a warning. The
 model stopping the loop still gets the turn scored — a verified result is recorded as success, not
 as "the model gave up".
 
@@ -159,9 +172,13 @@ own message with role `tool` (`[tool result: bash]` plus the output, credentials
 assistant messages list the calls they made. The rubrics rank a `tool` message above anything the
 assistant says a command printed, so a claimed result without a recorded one does not verify.
 
-**A judge that cannot answer never traps the session.** Transport failures fail open and disable the
-gate for the session after a few errors, with a warning. That is the deliberate opposite of a
-fail-closed evaluator: a broken judge must not hold your session hostage.
+**A judge that cannot answer never traps the session.** A failed judge call fails open with a
+warning that the stop went through unjudged; the goal stays armed and is judged at the next stop.
+`goal.disableAfterJudgeErrors` consecutive failures disable the gate for the session, and a
+misconfigured judge (401/403/404) disables it at once. A dead gateway is retried after a five-minute
+backoff; stops inside that window count as the same outage, and an interrupt is not a failure.
+That is the deliberate opposite of a fail-closed evaluator: a broken judge must not hold your
+session hostage.
 
 ## Configuration
 
@@ -226,9 +243,10 @@ overrides the path; `OMP_LOOP_GOAL_STATE` overrides the state directory
   ended with `loop_schedule({stop:true})` gets one last scoring pass when that turn finishes.
 - **Reports and command output never start a model turn.** Only work does: the first tick, a
   wakeup, arming a gate with `/loop-goal goal`, and `/loop-goal resume`.
-- **Todo ticker** — with a todo list present, open items are judged against the transcript with a
-  debounce: a check mark is a promise the work happened, so an item only flips after consecutive
-  agreeing verdicts.
+- **Todo ticker** — while a goal, run or loop is active and a todo list is present, each open item
+  is judged against the transcript with a debounce: a check mark is a promise the work happened, so
+  an item only flips after consecutive agreeing verdicts. The model is then asked, once, to mark it
+  with `todo`'s `done` op.
 
 ## Tests
 
@@ -239,7 +257,7 @@ injected.
 BUN_BE_BUN=1 omp test/run.ts     # using the omp binary as Bun
 ```
 
-86 tests: config merge/validation, branch projection, prompt sentinels and caps, all documented
+98 tests: config merge/validation, branch projection, prompt sentinels and caps, all documented
 `/loop` parsing examples and cron rounding, cron evaluation, judge parsing/timeout/HTTP/backoff, gate
 transitions (met, not-met, impossible, fail-open, capped), scheduler behaviour (arming, clamping,
 keepalive, restore), the combined run (success, feedback, cap, stall, escalation, wakeups), model-stop

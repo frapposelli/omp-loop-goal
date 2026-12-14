@@ -189,7 +189,7 @@ export class LoopGoalRun {
 			if (!running) return;
 			const gate = this.gate.goal;
 			if (gate && gate.judgeErrors >= this.cfg.goal.disableAfterJudgeErrors) {
-				this.finish("paused", `the judge is unavailable (${message})`);
+				this.finish("stopped", `the judge is unavailable (${message})`);
 				return;
 			}
 			this.scheduleNext(`verifier unavailable: ${message}`);

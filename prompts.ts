@@ -1,6 +1,8 @@
 // The exact prompt strings: goal directive, loop skill, autonomous preamble, judge rubrics,
 // task-ticker instructions. Pure module; interpolation is `{{key}}` replacement, no template engine.
 
+import type { QuestionBool } from "./types.ts";
+
 export const AUTONOMOUS_PREAMBLE = `# Autonomous loop check
 
 You're being invoked on a timer while the user is away or occupied. The point is to keep work moving forward without the user driving every step - finishing things they started, maintaining PRs they're building, catching problems before they come back to find them, and following through on the *spirit* of the task they gave you, not just its literal scope. The user set you loose on their work, and the value you provide comes from reliably advancing things they've already set in motion.
@@ -267,6 +269,11 @@ export const TICKER_QUESTION = {
 		false: "It never started, was blocked or refused, was skipped, or only appears as a plan.",
 	},
 } as const;
+
+/** The ticker question for one item: it rides in the instructions, so every answer has a subject. */
+export function tickerQuestion(item: string): QuestionBool {
+	return { ...TICKER_QUESTION, instructions: `${TICKER_QUESTION.instructions}\n\nThe item:\n<item>\n${item}\n</item>` };
+}
 
 /** Judge question ids. */
 export const Q = { gate: "satisfied", impossible: "impossible", score: "score", ticker: "done", loop: "continue" } as const;

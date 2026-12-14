@@ -42,16 +42,23 @@ const GOAL_USAGE = [
 	"  /loop-goal goal <condition>          only the stop gate, no loop",
 	"  /loop-goal loop [interval] <prompt>  only the loop, no gate",
 	"  /loop-goal pause | resume | clear    control the stop gate",
+	"",
+	"  /loop-goal [flags] -- <condition>    everything after -- is the condition, verbatim",
 ].join("\n");
+
+/** Subcommands that take no argument: followed by more text, the word is just how a condition starts. */
+const BARE_SUBCOMMANDS: Record<string, true> = { help: true, status: true, report: true, config: true, stop: true, clear: true, pause: true, resume: true };
 
 /** Dispatch `/loop-goal ...`. Always returns text (the caller shows it). */
 export async function handleLoopGoalCommand(args: string | undefined, ctx: CommandContext): Promise<string> {
 	const raw = String(args ?? "").trim();
 	if (!raw) return GOAL_USAGE;
-	const [head, ...rest] = raw.split(/\s+/);
+	const [head] = raw.split(/\s+/);
 	const tail = raw.slice(head.length).trim();
+	const sub = head.toLowerCase();
+	if (tail && BARE_SUBCOMMANDS[sub] === true) return await startCombined(ctx, raw, false);
 
-	switch (head.toLowerCase()) {
+	switch (sub) {
 		case "help":
 		case "-h":
 		case "--help":
@@ -101,6 +108,8 @@ export async function handleLoopGoalCommand(args: string | undefined, ctx: Comma
 		case "new":
 			return await startCombined(ctx, tail, true);
 		default:
+			// One bare word is far more often a mistyped subcommand than a condition worth a run.
+			if (!tail && !head.startsWith("-")) return `Unknown subcommand "${head}". To use it as the condition: /loop-goal -- ${head}\n\n${GOAL_USAGE}`;
 			return await startCombined(ctx, raw, false);
 	}
 }
@@ -113,17 +122,20 @@ interface Flags {
 	errors: string[];
 }
 
-/** Split `--flag value` pairs out of the argument string. */
+/** Split `--flag value` pairs out of the argument string; a lone `--` ends them and the rest is the condition as typed. */
 export function parseFlags(input: string): Flags {
 	const errors: string[] = [];
 	let autonomous = false;
 	let maxIterations: number | undefined;
 	let budget: number | undefined;
 	const words: string[] = [];
-	const tokens = String(input ?? "").split(/\s+/).filter(Boolean);
+	const text = String(input ?? "");
+	const end = /(?:^|\s)--(?=\s|$)/.exec(text);
+	const literal = end ? text.slice(end.index + end[0].length).trim() : "";
+	const tokens = (end ? text.slice(0, end.index) : text).split(/\s+/).filter(Boolean);
 	for (let i = 0; i < tokens.length; i++) {
 		const token = tokens[i];
-		if (token === "--autonomous" || token === "-a") {
+		if (token === "--autonomous") {
 			autonomous = true;
 			continue;
 		}
@@ -143,6 +155,7 @@ export function parseFlags(input: string): Flags {
 		}
 		words.push(token);
 	}
+	if (literal) words.push(literal);
 	return { condition: words.join(" ").trim(), autonomous, maxIterations, budget, errors };
 }
 
@@ -232,14 +245,14 @@ export async function handleLoopCommand(args: string | undefined, ctx: CommandCo
 		"  check the deploy             self-paced: the model picks the delay",
 		"  /loop stop | list | status",
 	].join("\n");
-	const [head, ...rest] = raw.split(/\s+/);
-	const tail = raw.slice(head.length).trim();
-	if (head.toLowerCase() === "stop") {
+	// `stop`, `list` and `status` are subcommands only on their own: "stop the server when idle" is a prompt.
+	const sub = /\s/.test(raw) ? "" : raw.toLowerCase();
+	if (sub === "stop") {
 		if (!ctx.loops.active.length) return "No loop is scheduled in this session.";
 		ctx.loops.stopAll("the user ran /loop stop");
 		return "All loops stopped.";
 	}
-	if (head.toLowerCase() === "list" || head.toLowerCase() === "status") {
+	if (sub === "list" || sub === "status") {
 		const loops = ctx.loops.active;
 		if (!loops.length) return "No loop is scheduled in this session.";
 		return loops

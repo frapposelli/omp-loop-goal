@@ -13,7 +13,7 @@ import { GoalController, buildGoalState, checkCondition, displayLength, type Goa
 import type { GatewayResponse, GatewayTransport } from "../gateway.ts";
 import { GatewayUnavailableError } from "../gateway.ts";
 import { JUDGE_BACKOFF_MS, JudgeClient, JudgeError, levelFromScore, parseJudgeResponse } from "../judge.ts";
-import { LoopScheduler, compileCron, cronMatches, cronOf, nextCronFire, parseLoop, type LoopHost } from "../loop.ts";
+import { KEEPALIVE_MAX_BLOCKS, LoopScheduler, compileCron, cronMatches, cronOf, nextCronFire, parseLoop, type LoopHost } from "../loop.ts";
 import { LoopGoalRun, type LoopGoalHost } from "../loopgoal.ts";
 import {
 	AUTONOMOUS_LOOP_DYNAMIC_SENTINEL,
@@ -36,7 +36,7 @@ import {
 	strongResultQuestion,
 } from "../prompts.ts";
 import { FINAL_REPORT_DELIVERED_ENTRY, FINAL_REPORT_ENTRY, projectGoal, projectLoopGoal, projectTodos, openTodoItems, readTranscript, touchedFiles, undeliveredFinalReport, GOAL_ENTRY, type BranchEntryLike } from "../state.ts";
-import { runTicker, TICKER_QUESTION_PREFIX } from "../ticker.ts";
+import { runTicker, tickerCommitPrompt, TICKER_QUESTION_PREFIX } from "../ticker.ts";
 import { humanDelta, renderChip, statusReport } from "../ui.ts";
 import type { JudgeAnswer, JudgeState, LoopGoalRecord, LoopRecord, Questions, TickerRecord } from "../types.ts";
 
@@ -456,8 +456,76 @@ test("a judge failure fails open so the user is never trapped", async () => {
 	gw.fail(new GatewayUnavailableError("no judge"));
 	assert.equal(await pending, undefined);
 	assert.equal(goal.goal?.status, "active");
-	assert.ok(log.notified.some((t) => t.includes("unavailable")));
+	assert.ok(log.notified.some((t) => t.includes("allowed without a verdict")), "a stop let through unjudged is announced");
+	assert.equal(goal.judgeUnavailable, false, "one dead gateway does not disable the gate for the session");
+	assert.equal(goal.goal?.judgeErrors, 1);
+});
+test("stops skipped inside the judge's backoff window are one outage, not repeated failures", async () => {
+	const gw = fakeGateway();
+	let now = 1_000;
+	const { host } = fakeGoalHost();
+	const goal = new GoalController(host, new JudgeClient(gw, () => now), cfgWith({ goal: { disableAfterJudgeErrors: 3 } }));
+	await goal.activate("anything");
+
+	const pending = goal.onStop({ messages: [] });
+	await flush();
+	gw.fail(new GatewayUnavailableError("gateway exited"));
+	await pending;
+	for (let i = 0; i < 5; i++) assert.equal(await goal.onStop({ messages: [] }), undefined);
+	assert.equal(gw.requests.length, 1);
+	assert.equal(goal.goal?.judgeErrors, 1);
+	assert.equal(goal.judgeUnavailable, false);
+
+	// The window passes and the judge answers: the gate is judging again.
+	now += JUDGE_BACKOFF_MS + 1;
+	const retried = goal.onStop({ messages: [] });
+	await flush();
+	gw.respond(answers({ [Q.gate]: boolAnswer(0.05) }));
+	assert.equal((await retried)?.decision, "block");
+	assert.equal(goal.goal?.judgeErrors, 0);
+});
+test("only consecutive judge failures disable the gate; a misconfigured judge disables it at once", async () => {
+	const gw = fakeGateway();
+	const { host } = fakeGoalHost();
+	const goal = new GoalController(host, new JudgeClient(gw), cfgWith({ judge: { timeoutMs: 1000 }, goal: { disableAfterJudgeErrors: 2 } }));
+	await goal.activate("anything");
+	const stopWith = async (answer: () => void) => {
+		const pending = goal.onStop({ messages: [] });
+		await flush();
+		answer();
+		return pending;
+	};
+	const timeout = () => gw.fail(new Error("request deadline exceeded"));
+	const notMet = () => gw.respond(answers({ [Q.gate]: boolAnswer(0.05) }));
+
+	await stopWith(timeout);
+	await stopWith(notMet);
+	await stopWith(timeout);
+	assert.equal(goal.judgeUnavailable, false, "two failures with a verdict between them are not consecutive");
+	await stopWith(timeout);
 	assert.equal(goal.judgeUnavailable, true);
+
+	const fresh = new GoalController(fakeGoalHost().host, new JudgeClient(gw), cfgWith({}));
+	await fresh.activate("anything");
+	const pending = fresh.onStop({ messages: [] });
+	await flush();
+	gw.respond({ error: { message: "no credential" } }, 401);
+	await pending;
+	assert.equal(fresh.judgeUnavailable, true);
+});
+test("an interrupt while the judge is answering is not a judge failure", async () => {
+	const gw = fakeGateway();
+	const { host, log } = fakeGoalHost();
+	const goal = new GoalController(host, new JudgeClient(gw), cfgWith({}));
+	await goal.activate("anything");
+	const interrupt = new AbortController();
+	const pending = goal.onStop({ messages: [], signal: interrupt.signal });
+	await flush();
+	interrupt.abort();
+	gw.fail(new Error("aborted"));
+	assert.equal(await pending, undefined);
+	assert.equal(goal.goal?.judgeErrors, 0);
+	assert.deepEqual(log.notified, []);
 });
 test("the attempt cap opens the gate instead of blocking forever", async () => {
 	const gw = fakeGateway();
@@ -644,6 +712,28 @@ test("the keepalive only fires while a dynamic tick is unsettled", () => {
 	loops.schedule({ delaySeconds: 120, reason: "waiting" });
 	loops.settle();
 	assert.equal(loops.keepalive(), undefined);
+});
+test("the keepalive gives up after its reminders and arms the wakeup itself", () => {
+	const { host, timers } = fakeLoopHost();
+	const loops = new LoopScheduler(host, cfgWith({}), () => 0);
+	loops.start(parseLoop("work")!);
+	for (let i = 0; i < KEEPALIVE_MAX_BLOCKS; i++) assert.equal(loops.keepalive()?.decision, "block");
+	assert.equal(loops.keepalive(), undefined, "a model that never schedules cannot hold the session forever");
+	const loop = loops.dynamicLoop()!;
+	assert.match(loop.delayReason, /did not call loop_schedule/);
+	assert.equal(loop.nextFireAt, cfgWith({}).loop.defaultDelaySeconds * 1000, "the loop stays alive");
+
+	// The next tick gets its own reminders.
+	[...timers.values()].at(-1)!.fn();
+	assert.equal(loops.keepalive()?.decision, "block");
+});
+test("the keepalive never blocks a turn that ended in an error", () => {
+	const { host } = fakeLoopHost();
+	const loops = new LoopScheduler(host, cfgWith({}), () => 0);
+	loops.start(parseLoop("work")!);
+	assert.equal(loops.keepalive(true), undefined);
+	assert.match(loops.dynamicLoop()!.delayReason, /ended in an error/);
+	assert.ok(loops.dynamicLoop()!.nextFireAt > 0, "the loop is re-armed rather than retried at once");
 });
 test("autonomous loops store a sentinel and resolve to the preamble on the first tick only", () => {
 	const { host, fired } = fakeLoopHost();
@@ -1066,6 +1156,38 @@ test("the ticker debounces a done verdict before confirming it", async () => {
 	const secondVerdict = await second;
 	assert.equal(secondVerdict.confirmedDone.length, 2);
 });
+test("each ticker question names its own item, and the task fields stay neutral", async () => {
+	const gw = fakeGateway();
+	const pending = runTicker(new JudgeClient(gw), cfgWith({}), undefined, { messages: [], phases: phases() }, () => 0);
+	await flush();
+	const body = gw.requests[0].body as { questions: Questions; state: JudgeState };
+	const instructions = Object.values(body.questions).map((q) => q.instructions);
+	assert.match(instructions[0], /<item>\nwrite the parser\n<\/item>/);
+	assert.match(instructions[1], /<item>\nrun the tests\n<\/item>/);
+	assert.equal(/parser|tests/.test(body.state.original_task + body.state.current_task), false, "an item in a task field reads as evidence it was done");
+	gw.respond(answers(Object.fromEntries(Object.keys(body.questions).map((k) => [k, boolAnswer(0.1)]))));
+	await pending;
+});
+test("a confirmed item is handed to the model once, through the todo tool's done op", async () => {
+	const cfg = cfgWith({ ticker: { debounceTicks: 2 } });
+	let previous: TickerRecord | undefined;
+	const confirmed: number[] = [];
+	for (let tick = 0; tick < 4; tick++) {
+		const gw = fakeGateway();
+		const pending = runTicker(new JudgeClient(gw), cfg, previous, { messages: [], phases: phases() }, () => tick);
+		await flush();
+		const body = gw.requests[0].body as { questions: Questions };
+		gw.respond(answers(Object.fromEntries(Object.keys(body.questions).map((k) => [k, boolAnswer(0.9)]))));
+		const verdict = await pending;
+		previous = verdict.updated;
+		confirmed.push(verdict.confirmedDone.length);
+	}
+	assert.deepEqual(confirmed, [0, 2, 0, 0], "an item the model has not ticked yet is not re-announced every turn");
+
+	const prompt = tickerCommitPrompt([{ content: "write the parser" }]);
+	assert.match(prompt, /`op: "done"` and `task` set to the item's exact text/);
+	assert.match(prompt, /- write the parser/);
+});
 test("the ticker does nothing without a todo list", async () => {
 	const gw = fakeGateway();
 	const verdict = await runTicker(new JudgeClient(gw), cfgWith({}), undefined, { messages: [], phases: [] }, () => 0);
@@ -1117,10 +1239,46 @@ test("/loop-goal <condition> starts a run and reports it", async () => {
 });
 test("running it again while active reports status instead of starting a second loop", async () => {
 	const h = commandHarness();
-	await handleLoopGoalCommand("first", h.ctx);
-	const second = await handleLoopGoalCommand("second", h.ctx);
+	await handleLoopGoalCommand("first condition", h.ctx);
+	const second = await handleLoopGoalCommand("second condition", h.ctx);
 	assert.match(second, /already active/);
-	assert.equal(h.record?.condition, "first");
+	assert.equal(h.record?.condition, "first condition");
+});
+test("a condition that starts with a subcommand word is a condition", async () => {
+	for (const condition of ["stop the flaky test from failing", "status page returns 200", "clear the lint backlog", "help text lists every flag"]) {
+		const h = commandHarness();
+		assert.match(await handleLoopGoalCommand(condition, h.ctx), /Loop goal started/);
+		assert.equal(h.record?.condition, condition);
+		assert.equal(h.record?.phase, "running");
+	}
+});
+test("a lone unknown word is reported, not run; -- makes anything the condition", async () => {
+	const h = commandHarness();
+	assert.match(await handleLoopGoalCommand("statsu", h.ctx), /Unknown subcommand "statsu"/);
+	assert.equal(h.record, undefined);
+	assert.match(await handleLoopGoalCommand("--max-iterations 3 -- status", h.ctx), /Loop goal started/);
+	assert.equal(h.record?.condition, "status");
+	assert.equal(h.record?.maxIterations, 3);
+
+	const gated = commandHarness();
+	await handleLoopGoalCommand("goal -- new users can sign up", gated.ctx);
+	assert.equal(gated.goal.goal?.condition, "new users can sign up");
+});
+test("flag-shaped text inside a condition survives: after --, and -a anywhere", () => {
+	const literal = parseFlags("--autonomous -- keep --budget   and --max-iterations in the docs");
+	assert.equal(literal.condition, "keep --budget   and --max-iterations in the docs");
+	assert.equal(literal.autonomous, true);
+	assert.deepEqual(literal.errors, []);
+	const short = parseFlags("make `ls -a` list dotfiles");
+	assert.equal(short.condition, "make `ls -a` list dotfiles");
+	assert.equal(short.autonomous, false);
+});
+test("/loop subcommand words only act on their own; followed by text they are the prompt", async () => {
+	const h = commandHarness();
+	await handleLoopCommand("5m ping", h.ctx);
+	assert.match(await handleLoopCommand("stop the server when it goes idle", h.ctx), /Loop started: self-paced/);
+	assert.equal(h.loops.active.length, 2, "the existing loop was not stopped");
+	assert.equal(h.loops.dynamicLoop()?.prompt, "stop the server when it goes idle");
 });
 test("/loop-goal goal runs the gate alone, with visible acknowledgement", async () => {
 	const h = commandHarness();
@@ -1337,6 +1495,23 @@ test("a final report reaches the transcript exactly once, whichever path ends th
 	await later.agentEnd();
 	assert.equal(reports(later), 0, "a delivered report is not replayed by a later session");
 	await later.shutdown();
+});
+test("the ticker only judges while a goal, run or loop is active", async () => {
+	const todo = { type: "message", message: { role: "toolResult", details: { op: "init", phases: phases() } } } as BranchEntryLike;
+	const gw = fakeGateway();
+	const s = fakeSession("wire-ticker", [todo], gw);
+	await s.start();
+	await s.agentEnd();
+	assert.equal(gw.requests.length, 0, "a plain session with a todo list costs no judge call");
+
+	await s.cmd("goal DONE.txt exists");
+	const ended = s.agentEnd();
+	await flush();
+	assert.equal(gw.requests.length, 1);
+	const body = gw.requests[0].body as { questions: Questions };
+	gw.respond(answers(Object.fromEntries(Object.keys(body.questions).map((k) => [k, boolAnswer(0.1)]))));
+	await ended;
+	await s.shutdown();
 });
 test("each session persists its own loops; one session's writes never drop another's", async () => {
 	const a = fakeSession("wire-loops-a");

@@ -250,6 +250,9 @@ export interface LoopHost {
 	cwd(): string;
 }
 
+/** Reminders one tick may cost the model before the scheduler arms the next wakeup itself. */
+export const KEEPALIVE_MAX_BLOCKS = 3;
+
 export interface StartOptions {
 	autonomous?: boolean;
 }
@@ -261,6 +264,8 @@ export class LoopScheduler {
 	private readonly pending = new Set<string>();
 	/** Loops the model explicitly stopped this turn (never blocked afterwards). */
 	private readonly stoppedByModel = new Set<string>();
+	/** Keepalive blocks spent on each loop's current tick. */
+	private readonly nudges = new Map<string, number>();
 	/** Dynamic loops whose next wakeup the model chose itself during the current turn. */
 	private readonly paced = new Set<string>();
 	/** Text of the next `/loop-goal` tick, owned by the run; `undefined` when no run is active. */
@@ -447,6 +452,7 @@ export class LoopScheduler {
 		if (opts.prompt && !isSentinel(opts.prompt)) record.prompt = opts.prompt;
 		record.nextFireAt = this.now() + delay * 1000;
 		this.pending.delete(record.id);
+		this.nudges.delete(record.id);
 		this.host.persist(record);
 		this.arm(record);
 		this.host.updateStatus();
@@ -463,8 +469,12 @@ export class LoopScheduler {
 		}
 	}
 
-	/** `session_stop` keepalive: block only when a dynamic tick ended without scheduling. */
-	keepalive(): { decision: "block"; reason: string } | undefined {
+	/**
+	 * `session_stop` keepalive: block only when a dynamic tick ended without scheduling. A block
+	 * asks the model for one more turn, so it is pointless after a turn that failed and bounded
+	 * otherwise: past that the scheduler arms the default wakeup itself and lets the stop through.
+	 */
+	keepalive(turnFailed = false): { decision: "block"; reason: string } | undefined {
 		const record = this.dynamicLoop();
 		if (!record) return undefined;
 		if (this.stoppedByModel.has(record.id)) {
@@ -472,6 +482,14 @@ export class LoopScheduler {
 			return undefined;
 		}
 		if (!this.pending.has(record.id)) return undefined;
+		const nudges = this.nudges.get(record.id) ?? 0;
+		if (turnFailed || nudges >= KEEPALIVE_MAX_BLOCKS) {
+			const why = turnFailed ? "the turn ended in an error" : `the model did not call loop_schedule after ${nudges} reminder(s)`;
+			this.schedule({ loopId: record.id, delaySeconds: this.cfg.loop.defaultDelaySeconds, reason: why, fallback: true });
+			this.host.notify(`loop-goal: ${why}; the next run is scheduled at the default delay.`, "warning");
+			return undefined;
+		}
+		this.nudges.set(record.id, nudges + 1);
 		return {
 			decision: "block",
 			reason: fill(LOOP_CONTINUATION, { minDelay: this.cfg.loop.minDelaySeconds, maxDelay: this.cfg.loop.maxDelaySeconds }),
@@ -488,6 +506,7 @@ export class LoopScheduler {
 		}
 		this.pending.delete(id);
 		this.paced.delete(id);
+		this.nudges.delete(id);
 		this.loops.delete(id);
 		const stopped: LoopRecord = { ...record, nextFireAt: 0, stoppedAt: this.now(), stopReason: reason };
 		this.host.drop(stopped);

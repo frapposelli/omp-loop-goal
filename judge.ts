@@ -16,6 +16,8 @@ export class JudgeError extends Error {
 		readonly code: "http" | "invalid" | "timeout" | "config" | "unavailable",
 		message: string,
 		readonly status?: number,
+		/** Set when the call was skipped inside a backoff window: the same outage, not a new failure. */
+		readonly retryAt?: number,
 	) {
 		super(message);
 		this.name = "JudgeError";
@@ -56,7 +58,7 @@ export class JudgeClient {
 	/** Ask one or more questions about one state. */
 	async ask(state: JudgeState, questions: Questions, opts: JudgeOptions, signal?: AbortSignal): Promise<JudgeResult> {
 		const left = this.backoffUntil - this.now();
-		if (left > 0) throw new JudgeError("unavailable", `${this.backoffReason} (retry in ${Math.ceil(left / 1000)}s)`);
+		if (left > 0) throw new JudgeError("unavailable", `${this.backoffReason} (retry in ${Math.ceil(left / 1000)}s)`, undefined, this.backoffUntil);
 		const started = this.now();
 		const body = {
 			model: opts.model.join(","),

@@ -243,12 +243,12 @@ export class GoalController {
 			iteration: goal.iterations,
 		});
 		if (verdict.value) {
-			this.record = { ...goal, status: "met", lastReason: reason, updatedAt: this.now() };
+			this.record = { ...goal, status: "met", judgeErrors: 0, lastReason: reason, updatedAt: this.now() };
 			this.host.persist(this.record);
 			this.host.updateStatus();
 			return true;
 		}
-		this.record = { ...goal, lastReason: reason, updatedAt: this.now() };
+		this.record = { ...goal, judgeErrors: 0, lastReason: reason, updatedAt: this.now() };
 		this.host.persist(this.record);
 		return false;
 	}
@@ -266,8 +266,9 @@ export class GoalController {
 
 	/** Stop-gate evaluation. `undefined` allows the stop; a block starts another turn. */
 	async onStop(event: StopEvent): Promise<StopDecision> {
-		const goal = this.record;
-		if (!goal || goal.status !== "active") return undefined;
+		const armed = this.record;
+		if (!armed || armed.status !== "active") return undefined;
+		let goal = armed;
 		if (event.signal?.aborted) return undefined;
 		const last = event.last_assistant_message;
 		if (last?.stopReason === "error" || last?.stopReason === "aborted") return undefined;
@@ -296,8 +297,12 @@ export class GoalController {
 		try {
 			verdict = await this.client.judgeBool(state, Q.gate, goalGateQuestion(goal.condition), opts, event.signal);
 		} catch (err) {
+			// The user interrupting the stop is not the judge failing.
+			if (event.signal?.aborted) return undefined;
 			return this.onJudgeError(goal, err);
 		}
+		// The judge answered: earlier failures were not consecutive.
+		goal = { ...goal, judgeErrors: 0 };
 
 		if (verdict.value) {
 			this.record = { ...goal, status: "met", lastReason: `satisfied (p=${verdict.probability.toFixed(2)})`, updatedAt: this.now() };
@@ -359,30 +364,31 @@ export class GoalController {
 	}
 
 	/**
-	 * A judge that cannot answer must not trap the user: fail open, count the failure, and
-	 * disable the gate for the rest of the session after the configured number of errors.
+	 * A judge that cannot answer must not trap the user: fail open, say so, count the failure, and
+	 * disable the gate for the rest of the session after the configured number of consecutive
+	 * errors. Only a misconfigured judge (no credential, no such model) disables it at once: a
+	 * gateway that died or timed out may answer the next stop.
 	 */
 	private onJudgeError(goal: GoalRecord, err: unknown): StopDecision {
 		const message = err instanceof JudgeError ? `${err.code}: ${err.message}` : String((err as Error)?.message ?? err);
-		const errors = goal.judgeErrors + 1;
-		const permanent = err instanceof JudgeError && (err.code === "unavailable" || err.code === "config");
-		const disable = permanent || errors >= this.cfg.goal.disableAfterJudgeErrors;
-		this.record = {
-			...goal,
-			judgeErrors: errors,
-			lastReason: `judge error: ${message}`,
-			...(disable ? { status: "active" as const } : {}),
-			updatedAt: this.now(),
-		};
+		// A call skipped inside the client's backoff window is the outage already counted.
+		const skipped = err instanceof JudgeError && err.retryAt !== undefined;
+		const errors = skipped ? goal.judgeErrors : goal.judgeErrors + 1;
+		const disable = (err instanceof JudgeError && err.code === "config") || errors >= this.cfg.goal.disableAfterJudgeErrors;
+		this.record = { ...goal, judgeErrors: errors, lastReason: `judge error: ${message}`, updatedAt: this.now() };
 		this.host.persist(this.record);
 		this.host.updateStatus();
 		this.host.log({ kind: "judge-error", goalId: goal.id, judgeModel: this.cfg.judge.model.join(","), verdict: "error", reason: message, latencyMs: 0, iteration: goal.iterations });
 		if (disable) {
 			this.gateDisabled = true;
 			this.host.notify(`loop-goal: the judge is unavailable (${message}). The stop gate is disabled for this session; set judge.model in ~/.config/omp-loop-goal/config.json.`, "warning");
+			return undefined;
 		}
-		if (this.cfg.goal.failOpenOnJudgeError) return undefined;
-		if (disable) return undefined;
+		if (this.cfg.goal.failOpenOnJudgeError) {
+			// The session is about to go idle with the goal still armed: never let that pass unseen.
+			this.host.notify(`loop-goal: the judge could not answer (${message}). This stop was allowed without a verdict; the goal stays active and is judged at the next stop.`, "warning");
+			return undefined;
+		}
 		return { decision: "block", reason: `The stop gate could not be evaluated (${message}). Verify the condition directly: ${goal.condition}` };
 	}
 

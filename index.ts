@@ -370,7 +370,8 @@ export function registerLoopGoal(pi: ExtensionAPI, transport: GatewayTransport =
 			await run.afterTick();
 			const gated = await goal.onStop(stopEvent);
 			if (gated) return gated;
-			return loops.keepalive();
+			const ended = stopEvent.last_assistant_message?.stopReason;
+			return loops.keepalive(ended === "error" || ended === "aborted");
 		} catch (err) {
 			pi.logger?.error?.(`loop-goal session_stop: ${(err as Error)?.message}`);
 			return undefined;
@@ -447,6 +448,8 @@ export function registerLoopGoal(pi: ExtensionAPI, transport: GatewayTransport =
 	/** Task ticker: reconcile todos with what actually happened, debounced. */
 	async function runTickerPass(ctx: ExtensionContext): Promise<void> {
 		if (!cfg.ticker.enabled) return;
+		// Installing the extension must not put a judge call on every turn of every session.
+		if (goal.goal?.status !== "active" && loopGoalRecord?.phase !== "running" && !loops.active.length) return;
 		const branch = branchNow();
 		const phases = projectTodos(branch);
 		if (!phases.length) return;
@@ -466,7 +469,7 @@ export function registerLoopGoal(pi: ExtensionAPI, transport: GatewayTransport =
 			const record: TickerRecord = verdict.updated;
 			pi.appendEntry(TICKER_ENTRY, record);
 			if (verdict.confirmedDone.length) {
-				const prompt = tickerCommitPrompt(phases, verdict.confirmedDone);
+				const prompt = tickerCommitPrompt(verdict.confirmedDone);
 				if (prompt) sendHidden(prompt);
 			}
 		} catch (err) {
