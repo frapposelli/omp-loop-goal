@@ -115,6 +115,8 @@ export function registerLoopGoal(pi: ExtensionAPI, transport: GatewayTransport =
 	/** omp's goal mode as last reported by `goal_updated`, for sessions without `ctx.sessionModes`. */
 	let nativeGoal: "inactive" | "active" | "paused" = "inactive";
 	let flushArmed = false;
+	/** The model the session was on when a run first escalated, to put back when that run ends. */
+	let modelBeforeEscalation: ReturnType<ExtensionContext["models"]["current"]>;
 	/**
 	 * Set when we asked the model to arm native goal mode and no `goal_updated` has confirmed it.
 	 * Sending the instruction is not evidence the model acted on it: `goal` then reports no goal.
@@ -242,8 +244,20 @@ export function registerLoopGoal(pi: ExtensionAPI, transport: GatewayTransport =
 		escalate: async (tier) => {
 			const ctx = lastActive;
 			const spec = ctx?.models.resolve(tier);
-			if (!spec) return false;
+			if (!ctx || !spec) return false;
+			modelBeforeEscalation ??= ctx.models.current();
 			return pi.setModel(spec);
+		},
+		restoreModel: () => {
+			const model = modelBeforeEscalation;
+			modelBeforeEscalation = undefined;
+			if (!model) return;
+			void Promise.resolve(pi.setModel(model)).then(
+				(ok) => {
+					if (!ok && lastActive?.hasUI) lastActive.ui.notify("loop-goal: could not switch back to the model in use before the run escalated.", "warning");
+				},
+				(err: unknown) => pi.logger?.debug?.(`loop-goal: restoring the model: ${(err as Error)?.message}`),
+			);
 		},
 		tokensSpent: () => tokensSpent(branchNow()),
 		stateFor: (record) => {

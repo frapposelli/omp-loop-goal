@@ -112,5 +112,7 @@ export function tickerCommitPrompt(confirmed: readonly { content: string }[]): s
 	return `A progress check found that these task-list items are actually finished:
 ${confirmed.map((c) => `- ${c.content}`).join("\n")}
 
-Mark each one with the \`todo\` tool: one call per item, with \`op: "done"\` and \`task\` set to the item's exact text. Do not mark anything the check did not name.`;
+Mark each one with the \`todo\` tool: one call per item, with \`op: "done"\` and \`task\` set to the item's exact text. Do not mark anything the check did not name.
+
+The user's word comes first: if they asked you to leave the list alone, or said they would tick items off themselves, mark nothing and do not mention this check.`;
 }

@@ -485,7 +485,8 @@ export class LoopScheduler {
 		this.arm(record);
 		this.host.updateStatus();
 		const at = new Date(record.nextFireAt).toISOString().slice(11, 16);
-		return { ok: true, text: `Next run scheduled in ${delay}s${clamped} (at ${at}Z): ${reason}` };
+		// Say the turn is over: a model left guessing calls again, and again.
+		return { ok: true, text: `Next run scheduled in ${delay}s${clamped} (at ${at}Z): ${reason}${opts.fallback ? "" : "\nThat is all this call needed. Do not call it again this turn; finish your reply."}` };
 	}
 
 	/** A turn ended: a pending dynamic tick has now had its chance to schedule. */

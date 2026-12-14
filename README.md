@@ -205,8 +205,9 @@ assistant says a command printed, so a claimed result without a recorded one doe
 **A judge that cannot answer never traps the session.** A failed judge call fails open with a
 warning that the stop went through unjudged; the goal stays armed and is judged at the next stop.
 `goal.disableAfterJudgeErrors` consecutive failures disable the gate for the session, and a
-misconfigured judge (401/403/404) disables it at once. A dead gateway is retried after a five-minute
-backoff; stops inside that window count as the same outage, and an interrupt is not a failure.
+misconfigured judge (401/403/404) disables it at once. A gateway process that dies is restarted on
+the next call; only a second death in a row starts a pause, 15 seconds doubling up to five
+minutes. Stops inside a pause count as the same outage, and an interrupt is not a failure.
 That is the deliberate opposite of a fail-closed evaluator: a broken judge must not hold your
 session hostage.
 
@@ -242,7 +243,8 @@ overrides the path; `OMP_LOOP_GOAL_STATE` overrides the state directory
 ```
 
 `loopGoal.tiers` is empty by default: escalation via `setModel` only happens when you name tiers
-(e.g. `["@default", "@slow"]`).
+(e.g. `["@default", "@slow"]`). A run that escalated switches the session back to the model it
+started on when it ends.
 
 ## Behaviour worth knowing
 
@@ -293,7 +295,7 @@ overrides the path; `OMP_LOOP_GOAL_STATE` overrides the state directory
 - **Todo ticker** — while a goal, run or loop is active and a todo list is present, each open item
   is judged against the transcript with a debounce: a check mark is a promise the work happened, so
   an item only flips after consecutive agreeing verdicts. The model is then asked, once, to mark it
-  with `todo`'s `done` op.
+  with `todo`'s `done` op, unless you told it to leave the list alone or to tick items yourself.
 
 ## Tests
 
@@ -304,7 +306,7 @@ injected.
 BUN_BE_BUN=1 omp test/run.ts     # using the omp binary as Bun
 ```
 
-117 tests: config merge/validation, branch projection, prompt sentinels and caps, all documented
+119 tests: config merge/validation, branch projection, prompt sentinels and caps, all documented
 `/loop` parsing examples and cron rounding, cron evaluation, judge parsing/timeout/HTTP/backoff, gate
 transitions (met, not-met, impossible, fail-open, capped), scheduler behaviour (arming, clamping,
 keepalive, restore), the combined run (success, feedback, cap, stall, escalation, wakeups), model-stop

@@ -27,6 +27,8 @@ export interface LoopGoalHost {
 	fireTick(prompt: string): void;
 	/** Change the working model for later ticks (escalation). */
 	escalate(tier: string): Promise<boolean>;
+	/** Put back the model the session was on before the run escalated. A no-op when it never did. */
+	restoreModel(): void;
 	/** Tokens the session has spent so far (input, output and cache writes). */
 	tokensSpent(): number;
 	/** Judge state for the current turn; `activity` counts the transcript's tool traffic. */
@@ -236,11 +238,14 @@ export class LoopGoalRun {
 		// A 0–4 score sits still through most of a long task, so a flat score is not a stall on its
 		// own: the turn must also have run no tool. Work without convergence ends at the iteration cap.
 		const progressed = record.lastScore === null || score > record.lastScore || activity !== record.lastActivity;
+		// The model's own wakeup, still ahead, is the run's next step: a turn that ends in one is
+		// waiting, which is neither progress nor a stall.
+		const wakeup = this.loops.modelWakeup();
 
 		record.lastScore = score;
 		record.lastReason = reason;
 		record.lastActivity = activity;
-		if (running) record.stalledTicks = progressed ? 0 : record.stalledTicks + 1;
+		if (running && !wakeup) record.stalledTicks = progressed ? 0 : record.stalledTicks + 1;
 		record.updatedAt = this.now();
 		this.host.persist(record);
 
@@ -269,9 +274,8 @@ export class LoopGoalRun {
 				return { verdict };
 			}
 		}
-		// The model's own wakeup, still ahead, is the run's next step: leave it armed and tell the
-		// gate this turn ended in a wait. Otherwise arm the default one.
-		const wakeup = this.loops.modelWakeup();
+		// Leave the model's wakeup armed and tell the gate this turn ended in a wait. Otherwise arm
+		// the default one.
 		if (wakeup) return { verdict: { ...verdict, wait: { until: wakeup.at, reason: wakeup.reason } } };
 		this.scheduleNext(reason);
 		return { verdict };
@@ -348,6 +352,9 @@ export class LoopGoalRun {
 		record.updatedAt = this.now();
 		this.host.persist(record);
 		this.loops.stopAll(`loop-goal ${phase}`);
+		// Escalation was for this run. Left in place, the session stays on the stronger (and
+		// dearer) model for whatever the user does next.
+		if (record.escalations > 0) this.host.restoreModel();
 		const report =
 			phase === "succeeded"
 				? `Loop goal reached after ${record.iteration} iteration(s) — score ${record.lastScore ?? "?"}/4.\n\nCondition: ${record.condition}\nVerifier: ${reason}`

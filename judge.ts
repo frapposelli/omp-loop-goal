@@ -7,8 +7,14 @@ import { JUDGE_STATE_PREAMBLE } from "./prompts.ts";
 import { isRecord } from "./textutil.ts";
 import type { JudgeAnswer, JudgeResponse, JudgeState, Question, Questions } from "./types.ts";
 
-/** How long the gateway is skipped after it could not answer at all (no judge, no credential). */
+/** How long the gateway is skipped after the backend refused for good (no judge, no credential). */
 export const JUDGE_BACKOFF_MS = 5 * 60_000;
+/**
+ * The pause after the gateway process fails a second time running; it doubles from there, up to
+ * `JUDGE_BACKOFF_MS`. A single death costs none: the process restarts on the next call, in about
+ * a second, and skipping the judge for minutes over it leaves a gate open for nothing.
+ */
+export const TRANSPORT_BACKOFF_MS = 15_000;
 
 export class JudgeError extends Error {
 	constructor(
@@ -40,6 +46,8 @@ export interface JudgeResult {
 export class JudgeClient {
 	private backoffUntil = 0;
 	private backoffReason = "";
+	/** Gateway process failures in a row; any response from it resets the count. */
+	private transportFailures = 0;
 
 	constructor(
 		private readonly gateway: GatewayTransport,
@@ -78,15 +86,20 @@ export class JudgeClient {
 		try {
 			res = await this.gateway.request("/v1/systemone", body, { timeoutMs: opts.timeoutMs, signal });
 		} catch (err) {
-			if (err instanceof GatewayUnavailableError) throw this.backOff(new JudgeError("unavailable", err.message));
+			if (err instanceof GatewayUnavailableError) {
+				this.transportFailures += 1;
+				const pause = this.transportFailures < 2 ? 0 : Math.min(JUDGE_BACKOFF_MS, TRANSPORT_BACKOFF_MS * 2 ** (this.transportFailures - 2));
+				throw this.backOff(new JudgeError("unavailable", err.message), pause);
+			}
 			if (signal?.aborted) throw err;
 			throw new JudgeError("timeout", `judge timed out after ${opts.timeoutMs}ms`);
 		}
+		this.transportFailures = 0;
 		if (res.status !== 200) {
 			const error = isRecord(res.body) && isRecord(res.body.error) ? res.body.error : undefined;
 			const message = `judge ${opts.model.join(",")}: ${typeof error?.message === "string" ? error.message : `HTTP ${res.status}`}`;
 			// No credential, no matching judge: this backend cannot answer at all for a while.
-			if (res.status === 401 || res.status === 403 || res.status === 404) throw this.backOff(new JudgeError("config", message, res.status));
+			if (res.status === 401 || res.status === 403 || res.status === 404) throw this.backOff(new JudgeError("config", message, res.status), JUDGE_BACKOFF_MS);
 			throw new JudgeError("http", message, res.status);
 		}
 		const parsed = parseJudgeResponse(res.body, questions);
@@ -126,8 +139,8 @@ export class JudgeClient {
 		return res;
 	}
 
-	private backOff(err: JudgeError): JudgeError {
-		this.backoffUntil = this.now() + JUDGE_BACKOFF_MS;
+	private backOff(err: JudgeError, pauseMs: number): JudgeError {
+		this.backoffUntil = this.now() + pauseMs;
 		this.backoffReason = err.message;
 		this.close();
 		return err;

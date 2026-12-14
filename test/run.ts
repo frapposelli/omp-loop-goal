@@ -12,7 +12,7 @@ import { handleLoopCommand, handleLoopGoalCommand, parseFlags, type CommandConte
 import { GoalController, buildGoalState, checkCondition, displayLength, type GoalHost } from "../goal.ts";
 import type { GatewayResponse, GatewayTransport } from "../gateway.ts";
 import { GatewayUnavailableError } from "../gateway.ts";
-import { JUDGE_BACKOFF_MS, JudgeClient, JudgeError, levelFromScore, parseJudgeResponse } from "../judge.ts";
+import { JUDGE_BACKOFF_MS, TRANSPORT_BACKOFF_MS, JudgeClient, JudgeError, levelFromScore, parseJudgeResponse } from "../judge.ts";
 import { KEEPALIVE_MAX_BLOCKS, MAX_TIMER_MS, LoopScheduler, compileCron, cronMatches, cronOf, nextCronFire, parseLoop, type LoopHost } from "../loop.ts";
 import { LoopGoalRun, type LoopGoalHost } from "../loopgoal.ts";
 import {
@@ -472,17 +472,20 @@ test("stops skipped inside the judge's backoff window are one outage, not repeat
 	const goal = new GoalController(host, new JudgeClient(gw, () => now), cfgWith({ goal: { disableAfterJudgeErrors: 3 } }));
 	await goal.activate("anything");
 
-	const pending = goal.onStop({ messages: [] });
-	await flush();
-	gw.fail(new GatewayUnavailableError("gateway exited"));
-	await pending;
+	// The gateway dies twice running: one death is retried at once, the second starts a pause.
+	for (let i = 0; i < 2; i++) {
+		const pending = goal.onStop({ messages: [] });
+		await flush();
+		gw.fail(new GatewayUnavailableError("gateway exited"));
+		await pending;
+	}
 	for (let i = 0; i < 5; i++) assert.equal(await goal.onStop({ messages: [] }), undefined);
-	assert.equal(gw.requests.length, 1);
-	assert.equal(goal.goal?.judgeErrors, 1);
+	assert.equal(gw.requests.length, 2);
+	assert.equal(goal.goal?.judgeErrors, 2);
 	assert.equal(goal.judgeUnavailable, false);
 
 	// The window passes and the judge answers: the gate is judging again.
-	now += JUDGE_BACKOFF_MS + 1;
+	now += TRANSPORT_BACKOFF_MS + 1;
 	const retried = goal.onStop({ messages: [] });
 	await flush();
 	gw.respond(answers({ [Q.gate]: boolAnswer(0.05) }));
@@ -635,6 +638,40 @@ test("a missing judge backs off instead of retrying every turn", async () => {
 	gw.respond(answers({ [Q.gate]: boolAnswer(0.5) }));
 	assert.equal((await retried).value, true);
 	assert.equal(gw.requests.length, 2);
+});
+
+test("one gateway death is retried on the next call; repeated deaths back off, doubling", async () => {
+	const gw = fakeGateway();
+	let now = 1_000;
+	const client = new JudgeClient(gw, () => now);
+	const state: JudgeState = { system: "", original_task: "", current_task: "", recent_messages: [], message_count: 0, tool_count: 0, context_is_excerpt: true };
+	const opts = { model: ["@judge"], timeoutMs: 1000, threshold: 0.5 };
+	const call = () => client.judgeBool(state, Q.gate, goalGateQuestion("cond"), opts);
+	const die = async () => {
+		const pending = call();
+		await flush();
+		gw.fail(new GatewayUnavailableError("gateway exited"));
+		await assert.rejects(pending, (err: unknown) => err instanceof JudgeError && err.code === "unavailable" && err.retryAt === undefined);
+	};
+	const skipped = () => assert.rejects(call(), (err: unknown) => err instanceof JudgeError && err.retryAt !== undefined);
+
+	await die();
+	await die();
+	assert.equal(gw.requests.length, 2, "the first death cost no pause: the gateway restarts in about a second");
+	await skipped();
+	now += TRANSPORT_BACKOFF_MS + 1;
+	await die();
+	now += TRANSPORT_BACKOFF_MS + 1;
+	await skipped();
+	now += TRANSPORT_BACKOFF_MS;
+	// An answer of any kind means the process is back; the next death is a first one again.
+	const answered = call();
+	await flush();
+	gw.respond(answers({ [Q.gate]: boolAnswer(0.9) }));
+	assert.equal((await answered).value, true);
+	await die();
+	await die();
+	assert.equal(gw.requests.length, 6);
 });
 
 // ── loop scheduler ───────────────────────────────────────────────────────────────────────
@@ -833,6 +870,7 @@ function loopGoalHarness(over: unknown = {}) {
 			escalations.push(tier);
 			return true;
 		},
+		restoreModel: () => void escalations.push("restore"),
 		tokensSpent: () => work.tokens,
 		stateFor: (r) => ({ messages: [{ role: "assistant", content: `working on ${r.condition}` }, { role: "toolResult", toolName: "bash", content: [{ type: "text", text: "1 fail" }] }], facts: "no files", activity: work.activity }),
 	};
@@ -1241,6 +1279,18 @@ test("repeated stalls escalate through the configured tiers before giving up", a
 	}
 	assert.deepEqual(h.escalations, ["@slow"]);
 	assert.equal(h.record?.escalations, 1);
+});
+test("a run that escalated puts the session's model back when it ends", async () => {
+	const h = loopGoalHarness({ loopGoal: { tiers: ["@slow"], escalateAfterStalledTicks: 1 } });
+	await h.run.start({ condition: "never", autonomous: false, maxIterations: 20 });
+	for (let i = 0; i < 3; i++) await scoreTick(h, 0.5);
+	assert.equal(h.record?.phase, "stalled", "the one tier is spent");
+	assert.deepEqual(h.escalations, ["@slow", "restore"]);
+
+	const plain = loopGoalHarness();
+	await plain.run.start({ condition: "never", autonomous: false, maxIterations: 20 });
+	plain.run.stop("the user ran /loop-goal stop");
+	assert.deepEqual(plain.escalations, [], "a run that never escalated has no model to put back");
 });
 test("escalation without configured tiers stops the stalled run", async () => {
 	const h = loopGoalHarness({ loopGoal: { tiers: [], escalateAfterStalledTicks: 1 } });
