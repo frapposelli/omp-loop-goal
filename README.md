@@ -322,6 +322,7 @@ injected.
 
 ```sh
 BUN_BE_BUN=1 omp test/run.ts     # using the omp binary as Bun
+bun test/run.ts                  # or plain Bun, which is what CI runs on every pull request
 ```
 
 122 tests: config merge/validation, branch projection, prompt sentinels and caps, all documented
